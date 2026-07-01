@@ -1,0 +1,28 @@
+.tabs { display: flex; background: #fff; margin-bottom: 20rpx; }
+.tab { flex: 1; text-align: center; padding: 24rpx 0; border-bottom: 4rpx solid transparent; }
+.tab.active { color: #409EFF; border-color: #409EFF; font-weight: bold; }
+.wo-card { margin: 20rpx; }
+.wo-header { display: flex; justify-content: space-between; margin-bottom: 12rpx; }
+.wo-no { color: #999; font-size: 24rpx; }
+.wo-status { font-size: 22rpx; padding: 4rpx 12rpx; border-radius: 8rpx; }
+.status-pending { background: #fdf6ec; color: #e6a23c; }
+.status-progress { background: #ecf5ff; color: #409EFF; }
+.status-done { background: #f0f9eb; color: #67c23a; }
+.wo-title { font-size: 30rpx; font-weight: bold; margin-bottom: 10rpx; }
+.wo-info { font-size: 26rpx; color: #666; margin-bottom: 6rpx; }
+.wo-actions { margin-top: 16rpx; display: flex; justify-content: flex-end; }
+.empty { text-align: center; color: #999; padding: 60rpx; }
+.btn-success { background: #67c23a; color: #fff; margin-left: 10rpx; }
+.loading-text { text-align: center; color: #999; font-size: 24rpx; padding: 20rpx; }
+.offline-bar {
+  background: #fdf6ec;
+  color: #e6a23c;
+  padding: 16rpx 30rpx;
+  font-size: 24rpx;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 0 20rpx 20rpx;
+  border-radius: 8rpx;
+}
+.retry-text { color: #409EFF; text-decoration: underline; }

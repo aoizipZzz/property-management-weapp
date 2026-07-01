@@ -1,0 +1,40 @@
+<view class="container">
+  <!-- 离线提示 -->
+  <view wx:if="{{offline}}" class="offline-bar">
+    <text>离线模式，数据可能不是最新</text>
+    <text class="retry-text" bindtap="retry">点击重试</text>
+  </view>
+
+  <!-- Tab 切换 -->
+  <view class="tabs">
+    <view class="tab {{activeTab==='pending'?'active':''}}" bindtap="switchTab" data-tab="pending">待处理</view>
+    <view class="tab {{activeTab==='done'?'active':''}}" bindtap="switchTab" data-tab="done">已完成</view>
+  </view>
+
+  <!-- 工单列表 -->
+  <view wx:for="{{list}}" wx:key="id" class="card wo-card" bindtap="goDetail" data-id="{{item.id}}">
+    <view class="wo-header">
+      <text class="wo-no">{{item.order_no}}</text>
+      <text wx:if="{{item.status === '待分配'}}" class="wo-status status-pending">{{item.status}}</text>
+      <text wx:if="{{item.status === '进行中'}}" class="wo-status status-progress">{{item.status}}</text>
+      <text wx:if="{{item.status === '已完成'}}" class="wo-status status-done">{{item.status}}</text>
+    </view>
+    <view class="wo-title">{{item.title}}</view>
+    <view class="wo-info">类型: {{item.wo_type}} | 优先级: {{item.priority}}</view>
+    <view class="wo-info">位置: {{item.location || '-'}}</view>
+    <view class="wo-actions">
+      <block wx:if="{{item.status === '待分配'}}">
+        <button class="btn-primary" size="mini" catchtap="startWork" data-id="{{item.id}}">接单</button>
+      </block>
+      <block wx:if="{{item.status === '进行中'}}">
+        <button class="btn-success" size="mini" catchtap="finishWork" data-id="{{item.id}}">完成工单</button>
+      </block>
+    </view>
+  </view>
+
+  <!-- 加载状态提示 -->
+  <view class="loading-text" wx:if="{{loading}}">加载中...</view>
+  <view class="loading-text" wx:if="{{!loading && !hasMore && list.length>0}}">已加载全部</view>
+
+  <view wx:if="{{list.length===0 && !loading}}" class="empty">暂无数据</view>
+</view>

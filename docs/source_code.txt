@@ -1,0 +1,4784 @@
+公建物业多项目管理应用系统 V1.0
+
+#======================================================================
+# 【第一部分：后端路由层 (API Router Layer) — FastAPI RESTful 接口实现】
+#======================================================================
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/routers/auth.py
+# 功能说明: 认证模块路由：登录鉴权、获取当前用户、修改密码
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from datetime import timedelta
+from app.database import get_db
+from app.models.user import User
+from app.schemas.auth import LoginRequest, LoginResponse, PasswordChange
+from app.utils.auth import verify_password, create_access_token, get_password_hash
+from app.utils.dependencies import get_current_active_user
+
+router = APIRouter(prefix="/api/v1/auth", tags=["认证"])
+
+
+@router.post("/login", response_model=LoginResponse)
+def login(req: LoginRequest, db: Session = Depends(get_db)):
+    """
+    用户登录接口
+    
+    参数:
+        req: 包含用户名和密码的登录请求
+        
+    返回:
+        包含 access_token 和用户信息的对象
+    """
+    try:
+        user = db.query(User).filter(User.username == req.username, User.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not user or not verify_password(req.password, user.password_hash):
+        raise HTTPException(status_code=400, detail="用户名或密码错误")
+    if not user.is_active:
+        raise HTTPException(status_code=400, detail="用户已被禁用")
+    
+    access_token = create_access_token(data={"sub": str(user.id)})
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": {
+            "id": user.id,
+--- Page 1 ---
+公建物业多项目管理应用系统 V1.0
+            "username": user.username,
+            "real_name": user.real_name,
+            "role_id": user.role_id,
+            "avatar": user.avatar,
+        }
+    }
+
+
+@router.get("/me")
+def me(current_user: User = Depends(get_current_active_user)):
+    """
+    获取当前登录用户信息
+    
+    返回:
+        当前用户的基本信息
+    """
+    return {
+        "id": current_user.id,
+        "username": current_user.username,
+        "real_name": current_user.real_name,
+        "phone": current_user.phone,
+        "email": current_user.email,
+        "role_id": current_user.role_id,
+        "avatar": current_user.avatar,
+    }
+
+
+@router.post("/change-password")
+def change_password(
+    req: PasswordChange,
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db)
+):
+    """
+    修改当前用户密码
+    
+    参数:
+        req: 包含旧密码和新密码的请求
+        
+    返回:
+        修改成功提示
+    """
+    if not verify_password(req.old_password, current_user.password_hash):
+        raise HTTPException(status_code=400, detail="原密码错误")
+    
+    try:
+        current_user.password_hash = get_password_hash(req.new_password)
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+--- Page 2 ---
+公建物业多项目管理应用系统 V1.0
+        raise HTTPException(status_code=500, detail=f"密码修改失败: {str(e)}")
+    
+    return {"msg": "密码修改成功"}
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/routers/projects.py
+# 功能说明: 项目管理路由：项目CRUD、人员分配、成员查询
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from typing import List
+from app.database import get_db
+from app.models.project import Project, UserProject, Company
+from app.models.user import User
+from app.schemas.project import ProjectCreate, ProjectUpdate, ProjectOut, UserProjectAssign
+from app.utils.dependencies import get_current_active_user, get_user_project_ids, require_admin
+from datetime import datetime
+
+router = APIRouter(prefix="/api/v1/projects", tags=["项目管理"])
+
+
+@router.get("", response_model=List[ProjectOut])
+def list_projects(
+    keyword: str = Query(None),
+    status: str = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询当前用户有权限的项目列表
+    
+    参数:
+        keyword: 项目名称关键字
+        status: 项目状态筛选
+        
+    返回:
+        项目列表（已排除已删除和已归档项目）
+    """
+    try:
+        allowed_ids = get_user_project_ids(current_user, db)
+        query = db.query(Project).filter(Project.is_deleted == 0, Project.id.in_(allowed_ids))
+        if keyword:
+            query = query.filter(Project.name.contains(keyword))
+        if status:
+            query = query.filter(Project.status == status)
+        projects = query.order_by(Project.created_at.desc()).all()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询项目列表失败: {str(e)}")
+--- Page 3 ---
+公建物业多项目管理应用系统 V1.0
+    
+    return projects
+
+
+@router.post("", response_model=ProjectOut)
+def create_project(
+    data: ProjectCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin)
+):
+    """
+    创建新项目（管理员权限）
+    
+    参数:
+        data: 项目创建信息
+        
+    返回:
+        创建成功的项目信息
+    """
+    project = Project(**data.model_dump())
+    
+    try:
+        db.add(project)
+        db.commit()
+        db.refresh(project)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"创建项目失败: {str(e)}")
+    
+    return project
+
+
+@router.get("/{project_id}", response_model=ProjectOut)
+def get_project(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询单个项目详情
+    
+    参数:
+        project_id: 项目ID
+        
+    返回:
+        项目详情
+    """
+    allowed_ids = get_user_project_ids(current_user, db)
+    if project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权访问该项目")
+--- Page 4 ---
+公建物业多项目管理应用系统 V1.0
+    
+    try:
+        project = db.query(Project).filter(Project.id == project_id, Project.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    
+    return project
+
+
+@router.put("/{project_id}", response_model=ProjectOut)
+def update_project(
+    project_id: int,
+    data: ProjectUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin)
+):
+    """
+    更新项目信息（管理员权限）
+    
+    参数:
+        project_id: 项目ID
+        data: 项目更新信息
+        
+    返回:
+        更新后的项目信息
+    """
+    try:
+        project = db.query(Project).filter(Project.id == project_id, Project.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(project, field, value)
+    
+    try:
+        db.commit()
+        db.refresh(project)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"更新项目失败: {str(e)}")
+    
+    return project
+
+
+--- Page 5 ---
+公建物业多项目管理应用系统 V1.0
+@router.delete("/{project_id}")
+def delete_project(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin)
+):
+    """
+    软删除项目（管理员权限）
+    
+    参数:
+        project_id: 项目ID
+        
+    返回:
+        删除成功提示
+    """
+    try:
+        project = db.query(Project).filter(Project.id == project_id, Project.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    
+    project.is_deleted = 1
+    
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"删除项目失败: {str(e)}")
+    
+    return {"msg": "删除成功"}
+
+
+@router.post("/assign-user")
+def assign_user_to_project(
+    data: UserProjectAssign,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin)
+):
+    """
+    分配用户到项目（管理员权限）
+    
+    参数:
+        data: 包含用户ID、项目ID和项目内角色的分配信息
+        
+    返回:
+        分配成功提示
+    """
+    try:
+--- Page 6 ---
+公建物业多项目管理应用系统 V1.0
+        exist = db.query(UserProject).filter_by(user_id=data.user_id, project_id=data.project_id).first()
+        if exist:
+            exist.role_in_project = data.role_in_project
+        else:
+            db.add(UserProject(**data.model_dump(), joined_at=datetime.now()))
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"分配用户失败: {str(e)}")
+    
+    return {"msg": "分配成功"}
+
+
+@router.get("/{project_id}/members")
+def project_members(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询项目成员列表
+    
+    参数:
+        project_id: 项目ID
+        
+    返回:
+        项目成员列表（包含用户基本信息和项目内角色）
+    """
+    allowed_ids = get_user_project_ids(current_user, db)
+    if project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权访问该项目")
+    
+    try:
+        ups = db.query(UserProject).filter_by(project_id=project_id).all()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询成员列表失败: {str(e)}")
+    
+    result = []
+    for up in ups:
+        user = db.query(User).filter_by(id=up.user_id, is_deleted=0).first()
+        if user:
+            result.append({
+                "user_id": user.id,
+                "real_name": user.real_name,
+                "username": user.username,
+                "role": up.role_in_project
+            })
+    
+    return result
+
+--- Page 7 ---
+公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+# 文件路径: backend/app/routers/users.py
+# 功能说明: 用户管理路由：用户CRUD、角色列表、操作日志
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from typing import List
+from app.database import get_db
+from app.models.user import User, Role, OperationLog
+from app.schemas.user import UserCreate, UserUpdate, UserOut
+from app.utils.dependencies import get_current_active_user, require_admin
+from app.utils.auth import get_password_hash
+from datetime import datetime
+
+router = APIRouter(prefix="/api/v1/users", tags=["用户管理"])
+
+
+@router.get("", response_model=List[UserOut])
+def list_users(
+    keyword: str = Query(None),
+    role_id: int = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin)
+):
+    """
+    分页查询用户列表（管理员权限）
+    
+    参数:
+        keyword: 用户名或真实姓名关键字
+        role_id: 按角色筛选
+        page: 页码，从1开始
+        page_size: 每页数量
+        
+    返回:
+        用户列表（已排除已删除用户）
+    """
+    try:
+        query = db.query(User).filter(User.is_deleted == 0)
+        if keyword:
+            query = query.filter(User.username.contains(keyword) | User.real_name.contains(keyword))
+        if role_id:
+            query = query.filter(User.role_id == role_id)
+        total = query.count()
+        users = query.offset((page - 1) * page_size).limit(page_size).all()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询用户列表失败: {str(e)}")
+--- Page 8 ---
+公建物业多项目管理应用系统 V1.0
+    
+    return users
+
+
+@router.post("", response_model=UserOut)
+def create_user(
+    data: UserCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin)
+):
+    """
+    创建新用户（管理员权限）
+    
+    参数:
+        data: 用户创建信息
+        
+    返回:
+        创建成功的用户信息
+    """
+    try:
+        if db.query(User).filter(User.username == data.username, User.is_deleted == 0).first():
+            raise HTTPException(status_code=400, detail="用户名已存在")
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    user = User(
+        username=data.username,
+        real_name=data.real_name,
+        phone=data.phone,
+        email=data.email,
+        password_hash=get_password_hash(data.password),
+        role_id=data.role_id,
+        is_active=data.is_active,
+    )
+    
+    try:
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        # 记录日志
+        db.add(OperationLog(
+            user_id=current_user.id,
+            action="CREATE",
+            module="用户管理",
+            detail=f"创建用户:{data.username}",
+            created_at=datetime.now()
+        ))
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+--- Page 9 ---
+公建物业多项目管理应用系统 V1.0
+        raise HTTPException(status_code=500, detail=f"创建用户失败: {str(e)}")
+    
+    return user
+
+
+@router.put("/{user_id}", response_model=UserOut)
+def update_user(
+    user_id: int,
+    data: UserUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin)
+):
+    """
+    更新指定用户信息（管理员权限）
+    
+    参数:
+        user_id: 用户ID
+        data: 用户更新信息
+        
+    返回:
+        更新后的用户信息
+    """
+    try:
+        user = db.query(User).filter(User.id == user_id, User.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(user, field, value)
+    
+    try:
+        db.commit()
+        db.refresh(user)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"更新用户失败: {str(e)}")
+    
+    return user
+
+
+@router.delete("/{user_id}")
+def delete_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin)
+):
+    """
+--- Page 10 ---
+公建物业多项目管理应用系统 V1.0
+    软删除指定用户（管理员权限）
+    
+    参数:
+        user_id: 用户ID
+        
+    返回:
+        删除成功提示
+    """
+    try:
+        user = db.query(User).filter(User.id == user_id, User.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    
+    user.is_deleted = 1
+    
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"删除用户失败: {str(e)}")
+    
+    return {"msg": "删除成功"}
+
+
+@router.get("/roles/list")
+def list_roles(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询所有角色列表
+    
+    返回:
+        角色列表
+    """
+    try:
+        return db.query(Role).all()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询角色列表失败: {str(e)}")
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/routers/dashboard.py
+# 功能说明: 驾驶舱路由：KPI统计、工单趋势、设备分布、项目健康度
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+--- Page 11 ---
+公建物业多项目管理应用系统 V1.0
+from sqlalchemy import func
+from sqlalchemy.exc import SQLAlchemyError
+from app.database import get_db
+from app.models.work_order import WorkOrder
+from app.models.equipment import Equipment
+from app.models.project import Project
+from app.models.user import User
+from app.utils.dependencies import get_current_active_user, get_user_project_ids
+from datetime import datetime, timedelta
+
+router = APIRouter(prefix="/api/v1/dashboard", tags=["驾驶舱"])
+
+
+@router.get("/overview")
+def dashboard_overview(
+    project_id: int = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    驾驶舱总览数据
+    
+    参数:
+        project_id: 可选，指定项目ID则只统计该项目
+        
+    返回:
+        包含KPI卡片、工单趋势、类型分布、设备状态、项目健康度的综合数据
+    """
+    try:
+        allowed_ids = get_user_project_ids(current_user, db)
+        
+        # 项目筛选条件
+        project_filter = [Project.id.in_(allowed_ids)]
+        wo_filter = [WorkOrder.is_deleted == 0, WorkOrder.project_id.in_(allowed_ids)]
+        eq_filter = [Equipment.is_deleted == 0, Equipment.project_id.in_(allowed_ids)]
+        if project_id:
+            project_filter.append(Project.id == project_id)
+            wo_filter.append(WorkOrder.project_id == project_id)
+            eq_filter.append(Equipment.project_id == project_id)
+        
+        # KPI统计
+        total_projects = db.query(Project).filter(*project_filter, Project.is_deleted == 0, Project.status != "已归档").count()
+        total_wos = db.query(WorkOrder).filter(*wo_filter).count()
+        pending_wos = db.query(WorkOrder).filter(*wo_filter, WorkOrder.status.in_(["待分配", "进行中"])).count()
+        total_equipment = db.query(Equipment).filter(*eq_filter).count()
+        fault_equipment = db.query(Equipment).filter(*eq_filter, Equipment.status.in_(["故障", "维修中"])).count()
+        
+        # 近7天工单趋势
+        dates = [(datetime.now() - timedelta(days=i)).strftime("%m-%d") for i in range(6, -1, -1)]
+        trend_data = []
+--- Page 12 ---
+公建物业多项目管理应用系统 V1.0
+        for i in range(6, -1, -1):
+            day_start = datetime.now() - timedelta(days=i + 1)
+            day_end = datetime.now() - timedelta(days=i)
+            cnt = db.query(WorkOrder).filter(
+                WorkOrder.is_deleted == 0,
+                WorkOrder.project_id.in_(allowed_ids),
+                WorkOrder.created_at >= day_start,
+                WorkOrder.created_at < day_end
+            ).count()
+            trend_data.append(cnt)
+        
+        # 工单类型分布
+        type_dist = db.query(WorkOrder.wo_type, func.count(WorkOrder.id)).filter(
+            WorkOrder.is_deleted == 0, WorkOrder.project_id.in_(allowed_ids)
+        ).group_by(WorkOrder.wo_type).all()
+        
+        # 设备状态分布
+        eq_status = db.query(Equipment.status, func.count(Equipment.id)).filter(
+            Equipment.is_deleted == 0, Equipment.project_id.in_(allowed_ids)
+        ).group_by(Equipment.status).all()
+        
+        # 项目健康度（简单算法：完成率）
+        health = []
+        for pid in allowed_ids[:5]:
+            p = db.query(Project).filter_by(id=pid, is_deleted=0).first()
+            if not p:
+                continue
+            total = db.query(WorkOrder).filter_by(project_id=pid, is_deleted=0).count()
+            done = db.query(WorkOrder).filter_by(project_id=pid, is_deleted=0, status="已完成").count()
+            rate = round(done / total * 100, 1) if total else 100
+            health.append({"name": p.name, "completion_rate": rate, "status": p.status})
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询驾驶舱数据失败: {str(e)}")
+    
+    return {
+        "kpi_cards": [
+            {"title": "在管项目", "value": total_projects, "unit": "个"},
+            {"title": "工单总数", "value": total_wos, "unit": "张"},
+            {"title": "待处理工单", "value": pending_wos, "unit": "张", "alert": pending_wos > 0},
+            {"title": "设备总数", "value": total_equipment, "unit": "台"},
+            {"title": "故障设备", "value": fault_equipment, "unit": "台", "alert": fault_equipment > 0},
+        ],
+        "work_order_trend": {"categories": dates, "data": trend_data},
+        "work_order_by_type": [{"name": t[0], "value": t[1]} for t in type_dist],
+        "equipment_status": [{"name": s[0], "value": s[1]} for s in eq_status],
+        "project_health": health,
+    }
+
+
+@router.get("/project/{project_id}")
+--- Page 13 ---
+公建物业多项目管理应用系统 V1.0
+def project_dashboard(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    单个项目的驾驶舱数据
+    
+    参数:
+        project_id: 项目ID
+        
+    返回:
+        包含完成率、工单统计、设备统计的项目数据
+    """
+    allowed_ids = get_user_project_ids(current_user, db)
+    if project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权访问")
+    
+    try:
+        total_wo = db.query(WorkOrder).filter_by(project_id=project_id, is_deleted=0).count()
+        done_wo = db.query(WorkOrder).filter_by(project_id=project_id, is_deleted=0, status="已完成").count()
+        pending_wo = db.query(WorkOrder).filter(
+            WorkOrder.project_id == project_id,
+            WorkOrder.is_deleted == 0,
+            WorkOrder.status.in_(["待分配", "进行中"])
+        ).count()
+        total_eq = db.query(Equipment).filter_by(project_id=project_id, is_deleted=0).count()
+        fault_eq = db.query(Equipment).filter_by(project_id=project_id, is_deleted=0, status="故障").count()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询项目数据失败: {str(e)}")
+    
+    return {
+        "project_id": project_id,
+        "completion_rate": round(done_wo / total_wo * 100, 1) if total_wo else 100,
+        "work_orders": {"total": total_wo, "done": done_wo, "pending": pending_wo},
+        "equipment": {"total": total_eq, "fault": fault_eq},
+    }
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/routers/equipment.py
+# 功能说明: 设备设施路由：设备台账CRUD、维保记录查询
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from typing import List
+from app.database import get_db
+from app.models.equipment import Equipment, MaintenancePlan, MaintenanceRecord
+from app.models.user import User
+--- Page 14 ---
+公建物业多项目管理应用系统 V1.0
+from app.schemas.equipment import EquipmentCreate, EquipmentUpdate, EquipmentOut, MaintenanceRecordOut
+from app.utils.dependencies import get_current_active_user, get_user_project_ids
+from datetime import datetime
+
+router = APIRouter(prefix="/api/v1/equipment", tags=["设备设施"])
+
+
+@router.get("", response_model=List[EquipmentOut])
+def list_equipment(
+    project_id: int = Query(None),
+    category: str = Query(None),
+    status: str = Query(None),
+    keyword: str = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询设备列表
+    
+    参数:
+        project_id: 按项目筛选
+        category: 按设备类别筛选
+        status: 按状态筛选
+        keyword: 设备名称或编码关键字
+        
+    返回:
+        设备列表（已排除已删除设备）
+    """
+    try:
+        allowed_ids = get_user_project_ids(current_user, db)
+        query = db.query(Equipment).filter(Equipment.is_deleted == 0)
+        if current_user.role_id != 1:
+            query = query.filter(Equipment.project_id.in_(allowed_ids))
+        if project_id:
+            query = query.filter(Equipment.project_id == project_id)
+        if category:
+            query = query.filter(Equipment.category == category)
+        if status:
+            query = query.filter(Equipment.status == status)
+        if keyword:
+            query = query.filter(Equipment.name.contains(keyword) | Equipment.code.contains(keyword))
+        items = query.order_by(Equipment.created_at.desc()).all()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询设备列表失败: {str(e)}")
+    
+    return items
+
+
+@router.post("", response_model=EquipmentOut)
+def create_equipment(
+--- Page 15 ---
+公建物业多项目管理应用系统 V1.0
+    data: EquipmentCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    创建设备
+    
+    参数:
+        data: 设备创建信息
+        
+    返回:
+        创建成功的设备信息
+    """
+    allowed_ids = get_user_project_ids(current_user, db)
+    if data.project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权操作")
+    
+    eq = Equipment(**data.model_dump())
+    
+    try:
+        db.add(eq)
+        db.commit()
+        db.refresh(eq)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"创建设备失败: {str(e)}")
+    
+    return eq
+
+
+@router.get("/{eq_id}", response_model=EquipmentOut)
+def get_equipment(
+    eq_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询单个设备详情
+    
+    参数:
+        eq_id: 设备ID
+        
+    返回:
+        设备详情
+    """
+    try:
+        eq = db.query(Equipment).filter(Equipment.id == eq_id, Equipment.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+--- Page 16 ---
+公建物业多项目管理应用系统 V1.0
+    if not eq:
+        raise HTTPException(status_code=404, detail="设备不存在")
+    
+    return eq
+
+
+@router.put("/{eq_id}", response_model=EquipmentOut)
+def update_equipment(
+    eq_id: int,
+    data: EquipmentUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    更新设备信息
+    
+    参数:
+        eq_id: 设备ID
+        data: 设备更新信息
+        
+    返回:
+        更新后的设备信息
+    """
+    try:
+        eq = db.query(Equipment).filter(Equipment.id == eq_id, Equipment.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not eq:
+        raise HTTPException(status_code=404, detail="设备不存在")
+    
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(eq, field, value)
+    
+    try:
+        db.commit()
+        db.refresh(eq)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"更新设备失败: {str(e)}")
+    
+    return eq
+
+
+@router.delete("/{eq_id}")
+def delete_equipment(
+    eq_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+--- Page 17 ---
+公建物业多项目管理应用系统 V1.0
+    """
+    软删除设备
+    
+    参数:
+        eq_id: 设备ID
+        
+    返回:
+        删除成功提示
+    """
+    try:
+        eq = db.query(Equipment).filter(Equipment.id == eq_id, Equipment.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not eq:
+        raise HTTPException(status_code=404, detail="设备不存在")
+    
+    eq.is_deleted = 1
+    
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"删除设备失败: {str(e)}")
+    
+    return {"msg": "删除成功"}
+
+
+@router.get("/{eq_id}/maintenance-records", response_model=List[MaintenanceRecordOut])
+def get_maintenance_records(
+    eq_id: int,
+    db: Session = Depends(get_db)
+):
+    """
+    查询设备的维保记录
+    
+    参数:
+        eq_id: 设备ID
+        
+    返回:
+        维保记录列表（按时间倒序）
+    """
+    try:
+        records = db.query(MaintenanceRecord).filter(
+            MaintenanceRecord.equipment_id == eq_id
+        ).order_by(MaintenanceRecord.created_at.desc()).all()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询维保记录失败: {str(e)}")
+    
+    return records
+--- Page 18 ---
+公建物业多项目管理应用系统 V1.0
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/routers/work_orders.py
+# 功能说明: 工单管理路由：工单CRUD、状态流转、记录追踪
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from typing import List
+from datetime import datetime
+from app.database import get_db
+from app.models.work_order import WorkOrder, WorkOrderRecord
+from app.models.user import User
+from app.schemas.work_order import WorkOrderCreate, WorkOrderUpdate, WorkOrderOut
+from app.utils.dependencies import get_current_active_user, get_user_project_ids
+import random
+
+router = APIRouter(prefix="/api/v1/work-orders", tags=["工单管理"])
+
+
+def generate_order_no() -> str:
+    """生成工单编号：WO + 年月日时分秒 + 2位随机数"""
+    return f"WO{datetime.now().strftime('%Y%m%d%H%M%S')}{random.randint(10, 99)}"
+
+
+@router.get("", response_model=List[WorkOrderOut])
+def list_work_orders(
+    project_id: int = Query(None),
+    status: str = Query(None),
+    wo_type: str = Query(None),
+    keyword: str = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    分页查询工单列表
+    
+    参数:
+        project_id: 按项目筛选
+        status: 按状态筛选
+        wo_type: 按工单类型筛选
+        keyword: 标题或编号关键字
+        page: 页码
+        page_size: 每页数量
+        
+    返回:
+        工单列表（已排除已删除工单）
+--- Page 19 ---
+公建物业多项目管理应用系统 V1.0
+    """
+    try:
+        allowed_ids = get_user_project_ids(current_user, db)
+        query = db.query(WorkOrder).filter(WorkOrder.is_deleted == 0)
+        if current_user.role_id != 1:
+            query = query.filter(WorkOrder.project_id.in_(allowed_ids))
+        if project_id:
+            query = query.filter(WorkOrder.project_id == project_id)
+        if status:
+            query = query.filter(WorkOrder.status == status)
+        if wo_type:
+            query = query.filter(WorkOrder.wo_type == wo_type)
+        if keyword:
+            query = query.filter(WorkOrder.title.contains(keyword) | WorkOrder.order_no.contains(keyword))
+        total = query.count()
+        items = query.order_by(WorkOrder.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询工单列表失败: {str(e)}")
+    
+    return items
+
+
+@router.post("", response_model=WorkOrderOut)
+def create_work_order(
+    data: WorkOrderCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    创建新工单
+    
+    参数:
+        data: 工单创建信息
+        
+    返回:
+        创建成功的工单信息
+    """
+    allowed_ids = get_user_project_ids(current_user, db)
+    if data.project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权在该项目下创建工单")
+    
+    wo = WorkOrder(
+        **data.model_dump(),
+        order_no=generate_order_no(),
+        creator_id=current_user.id,
+        status="待分配"
+    )
+    
+    try:
+        db.add(wo)
+--- Page 20 ---
+公建物业多项目管理应用系统 V1.0
+        db.commit()
+        db.refresh(wo)
+        # 创建操作记录
+        db.add(WorkOrderRecord(
+            work_order_id=wo.id,
+            operator_id=current_user.id,
+            action="创建工单",
+            content=data.description or "",
+            created_at=datetime.now()
+        ))
+        db.commit()
+        db.refresh(wo)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"创建工单失败: {str(e)}")
+    
+    return wo
+
+
+@router.get("/{wo_id}", response_model=WorkOrderOut)
+def get_work_order(
+    wo_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询单个工单详情
+    
+    参数:
+        wo_id: 工单ID
+        
+    返回:
+        工单详情（包含处理记录）
+    """
+    try:
+        wo = db.query(WorkOrder).filter(WorkOrder.id == wo_id, WorkOrder.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not wo:
+        raise HTTPException(status_code=404, detail="工单不存在")
+    
+    allowed_ids = get_user_project_ids(current_user, db)
+    if wo.project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权访问")
+    
+    return wo
+
+
+@router.put("/{wo_id}", response_model=WorkOrderOut)
+--- Page 21 ---
+公建物业多项目管理应用系统 V1.0
+def update_work_order(
+    wo_id: int,
+    data: WorkOrderUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    更新工单信息
+    
+    参数:
+        wo_id: 工单ID
+        data: 工单更新信息
+        
+    返回:
+        更新后的工单信息
+    """
+    try:
+        wo = db.query(WorkOrder).filter(WorkOrder.id == wo_id, WorkOrder.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not wo:
+        raise HTTPException(status_code=404, detail="工单不存在")
+    
+    old_status = wo.status
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(wo, field, value)
+    
+    if data.status and data.status != old_status:
+        if data.status == "已完成":
+            wo.completed_at = datetime.now()
+        db.add(WorkOrderRecord(
+            work_order_id=wo.id,
+            operator_id=current_user.id,
+            action=f"状态变更:{old_status}->{data.status}",
+            created_at=datetime.now()
+        ))
+    
+    try:
+        db.commit()
+        db.refresh(wo)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"更新工单失败: {str(e)}")
+    
+    return wo
+
+
+@router.delete("/{wo_id}")
+def delete_work_order(
+--- Page 22 ---
+公建物业多项目管理应用系统 V1.0
+    wo_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    软删除工单
+    
+    参数:
+        wo_id: 工单ID
+        
+    返回:
+        删除成功提示
+    """
+    try:
+        wo = db.query(WorkOrder).filter(WorkOrder.id == wo_id, WorkOrder.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not wo:
+        raise HTTPException(status_code=404, detail="工单不存在")
+    
+    wo.is_deleted = 1
+    
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"删除工单失败: {str(e)}")
+    
+    return {"msg": "删除成功"}
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/routers/fire.py
+# 功能说明: 消防管理路由：消防设施与演练框架接口
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from typing import List
+from app.database import get_db
+from app.models.fire import FireFacility, FireDrill
+from app.models.user import User
+from app.schemas.fire import (
+    FireFacilityCreate, FireFacilityUpdate, FireFacilityOut,
+    FireDrillCreate, FireDrillUpdate, FireDrillOut,
+)
+from app.utils.dependencies import get_current_active_user, get_user_project_ids
+
+router = APIRouter(prefix="/api/v1/fire", tags=["消防管理"])
+--- Page 23 ---
+公建物业多项目管理应用系统 V1.0
+
+
+# ========== 消防设施 ==========
+
+@router.get("/facilities", response_model=List[FireFacilityOut])
+def list_facilities(
+    project_id: int = Query(None),
+    facility_type: str = Query(None),
+    status: str = Query(None),
+    keyword: str = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询消防设施列表
+    
+    参数:
+        project_id: 按项目筛选
+        facility_type: 按设施类型筛选
+        status: 按状态筛选
+        keyword: 设施名称关键字
+        
+    返回:
+        消防设施列表（已排除已删除记录）
+    """
+    try:
+        allowed_ids = get_user_project_ids(current_user, db)
+        query = db.query(FireFacility).filter(
+            FireFacility.is_deleted == 0,
+            FireFacility.project_id.in_(allowed_ids)
+        )
+        if project_id:
+            query = query.filter(FireFacility.project_id == project_id)
+        if facility_type:
+            query = query.filter(FireFacility.facility_type == facility_type)
+        if status:
+            query = query.filter(FireFacility.status == status)
+        if keyword:
+            query = query.filter(FireFacility.name.contains(keyword))
+        items = query.order_by(FireFacility.created_at.desc()).all()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询消防设施列表失败: {str(e)}")
+    
+    return items
+
+
+@router.post("/facilities", response_model=FireFacilityOut)
+def create_facility(
+    data: FireFacilityCreate,
+    db: Session = Depends(get_db),
+--- Page 24 ---
+公建物业多项目管理应用系统 V1.0
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    创建消防设施
+    
+    参数:
+        data: 消防设施创建信息
+        
+    返回:
+        创建成功的消防设施信息
+    """
+    allowed_ids = get_user_project_ids(current_user, db)
+    if data.project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权在该项目下创建设施")
+    
+    facility = FireFacility(**data.model_dump())
+    
+    try:
+        db.add(facility)
+        db.commit()
+        db.refresh(facility)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"创建消防设施失败: {str(e)}")
+    
+    return facility
+
+
+@router.get("/facilities/{facility_id}", response_model=FireFacilityOut)
+def get_facility(
+    facility_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询消防设施详情
+    
+    参数:
+        facility_id: 设施ID
+        
+    返回:
+        消防设施详情
+    """
+    try:
+        facility = db.query(FireFacility).filter(
+            FireFacility.id == facility_id,
+            FireFacility.is_deleted == 0
+        ).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+--- Page 25 ---
+公建物业多项目管理应用系统 V1.0
+    
+    if not facility:
+        raise HTTPException(status_code=404, detail="消防设施不存在")
+    
+    allowed_ids = get_user_project_ids(current_user, db)
+    if facility.project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权访问")
+    
+    return facility
+
+
+@router.put("/facilities/{facility_id}", response_model=FireFacilityOut)
+def update_facility(
+    facility_id: int,
+    data: FireFacilityUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    更新消防设施信息
+    
+    参数:
+        facility_id: 设施ID
+        data: 设施更新信息
+        
+    返回:
+        更新后的消防设施信息
+    """
+    try:
+        facility = db.query(FireFacility).filter(
+            FireFacility.id == facility_id,
+            FireFacility.is_deleted == 0
+        ).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not facility:
+        raise HTTPException(status_code=404, detail="消防设施不存在")
+    
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(facility, field, value)
+    
+    try:
+        db.commit()
+        db.refresh(facility)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"更新消防设施失败: {str(e)}")
+    
+    return facility
+--- Page 26 ---
+公建物业多项目管理应用系统 V1.0
+
+
+@router.delete("/facilities/{facility_id}")
+def delete_facility(
+    facility_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    软删除消防设施
+    
+    参数:
+        facility_id: 设施ID
+        
+    返回:
+        删除成功提示
+    """
+    try:
+        facility = db.query(FireFacility).filter(
+            FireFacility.id == facility_id,
+            FireFacility.is_deleted == 0
+        ).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not facility:
+        raise HTTPException(status_code=404, detail="消防设施不存在")
+    
+    facility.is_deleted = 1
+    
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"删除消防设施失败: {str(e)}")
+    
+    return {"msg": "删除成功"}
+
+
+# ========== 消防演练 ==========
+
+@router.get("/drills", response_model=List[FireDrillOut])
+def list_drills(
+    project_id: int = Query(None),
+    keyword: str = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询消防演练记录列表
+--- Page 27 ---
+公建物业多项目管理应用系统 V1.0
+    
+    参数:
+        project_id: 按项目筛选
+        keyword: 演练标题关键字
+        
+    返回:
+        消防演练列表（已排除已删除记录）
+    """
+    try:
+        allowed_ids = get_user_project_ids(current_user, db)
+        query = db.query(FireDrill).filter(
+            FireDrill.is_deleted == 0,
+            FireDrill.project_id.in_(allowed_ids)
+        )
+        if project_id:
+            query = query.filter(FireDrill.project_id == project_id)
+        if keyword:
+            query = query.filter(FireDrill.title.contains(keyword))
+        items = query.order_by(FireDrill.drill_date.desc()).all()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询演练列表失败: {str(e)}")
+    
+    return items
+
+
+@router.post("/drills", response_model=FireDrillOut)
+def create_drill(
+    data: FireDrillCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    创建消防演练记录
+    
+    参数:
+        data: 演练创建信息
+        
+    返回:
+        创建成功的演练信息
+    """
+    allowed_ids = get_user_project_ids(current_user, db)
+    if data.project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权在该项目下创建演练记录")
+    
+    drill = FireDrill(**data.model_dump())
+    
+    try:
+        db.add(drill)
+        db.commit()
+        db.refresh(drill)
+--- Page 28 ---
+公建物业多项目管理应用系统 V1.0
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"创建演练记录失败: {str(e)}")
+    
+    return drill
+
+
+@router.get("/drills/{drill_id}", response_model=FireDrillOut)
+def get_drill(
+    drill_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询消防演练详情
+    
+    参数:
+        drill_id: 演练记录ID
+        
+    返回:
+        消防演练详情
+    """
+    try:
+        drill = db.query(FireDrill).filter(
+            FireDrill.id == drill_id,
+            FireDrill.is_deleted == 0
+        ).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not drill:
+        raise HTTPException(status_code=404, detail="演练记录不存在")
+    
+    allowed_ids = get_user_project_ids(current_user, db)
+    if drill.project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权访问")
+    
+    return drill
+
+
+@router.put("/drills/{drill_id}", response_model=FireDrillOut)
+def update_drill(
+    drill_id: int,
+    data: FireDrillUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    更新消防演练记录
+    
+--- Page 29 ---
+公建物业多项目管理应用系统 V1.0
+    参数:
+        drill_id: 演练记录ID
+        data: 演练更新信息
+        
+    返回:
+        更新后的演练信息
+    """
+    try:
+        drill = db.query(FireDrill).filter(
+            FireDrill.id == drill_id,
+            FireDrill.is_deleted == 0
+        ).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not drill:
+        raise HTTPException(status_code=404, detail="演练记录不存在")
+    
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(drill, field, value)
+    
+    try:
+        db.commit()
+        db.refresh(drill)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"更新演练记录失败: {str(e)}")
+    
+    return drill
+
+
+@router.delete("/drills/{drill_id}")
+def delete_drill(
+    drill_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    软删除消防演练记录
+    
+    参数:
+        drill_id: 演练记录ID
+        
+    返回:
+        删除成功提示
+    """
+    try:
+        drill = db.query(FireDrill).filter(
+            FireDrill.id == drill_id,
+            FireDrill.is_deleted == 0
+--- Page 30 ---
+公建物业多项目管理应用系统 V1.0
+        ).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not drill:
+        raise HTTPException(status_code=404, detail="演练记录不存在")
+    
+    drill.is_deleted = 1
+    
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"删除演练记录失败: {str(e)}")
+    
+    return {"msg": "删除成功"}
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/routers/visitors.py
+# 功能说明: 访客车辆路由：访客登记与查询框架接口
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from typing import List
+from app.database import get_db
+from app.models.visitor import Visitor
+from app.models.user import User
+from app.schemas.visitor import VisitorCreate, VisitorUpdate, VisitorOut
+from app.utils.dependencies import get_current_active_user, get_user_project_ids
+
+router = APIRouter(prefix="/api/v1/visitors", tags=["访客车辆"])
+
+
+@router.get("", response_model=List[VisitorOut])
+def list_visitors(
+    project_id: int = Query(None),
+    status: str = Query(None),
+    keyword: str = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    分页查询访客列表
+    
+    参数:
+        project_id: 按项目筛选
+--- Page 31 ---
+公建物业多项目管理应用系统 V1.0
+        status: 按访客状态筛选（预约/在访/已离开/已取消）
+        keyword: 姓名或手机号关键字
+        page: 页码
+        page_size: 每页数量
+        
+    返回:
+        访客列表（已排除已删除记录）
+    """
+    try:
+        allowed_ids = get_user_project_ids(current_user, db)
+        query = db.query(Visitor).filter(Visitor.is_deleted == 0, Visitor.project_id.in_(allowed_ids))
+        if project_id:
+            query = query.filter(Visitor.project_id == project_id)
+        if status:
+            query = query.filter(Visitor.status == status)
+        if keyword:
+            query = query.filter(Visitor.name.contains(keyword) | Visitor.phone.contains(keyword))
+        total = query.count()
+        items = query.order_by(Visitor.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"查询访客列表失败: {str(e)}")
+    
+    return items
+
+
+@router.post("", response_model=VisitorOut)
+def create_visitor(
+    data: VisitorCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    创建访客记录
+    
+    参数:
+        data: 访客创建信息
+        
+    返回:
+        创建成功的访客信息
+    """
+    allowed_ids = get_user_project_ids(current_user, db)
+    if data.project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权在该项目下创建访客")
+    
+    visitor = Visitor(**data.model_dump())
+    
+    try:
+        db.add(visitor)
+        db.commit()
+        db.refresh(visitor)
+--- Page 32 ---
+公建物业多项目管理应用系统 V1.0
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"创建访客失败: {str(e)}")
+    
+    return visitor
+
+
+@router.get("/{visitor_id}", response_model=VisitorOut)
+def get_visitor(
+    visitor_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    查询访客详情
+    
+    参数:
+        visitor_id: 访客ID
+        
+    返回:
+        访客详情（包含接待人信息）
+    """
+    try:
+        visitor = db.query(Visitor).filter(Visitor.id == visitor_id, Visitor.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not visitor:
+        raise HTTPException(status_code=404, detail="访客不存在")
+    
+    allowed_ids = get_user_project_ids(current_user, db)
+    if visitor.project_id not in allowed_ids:
+        raise HTTPException(status_code=403, detail="无权访问")
+    
+    return visitor
+
+
+@router.put("/{visitor_id}", response_model=VisitorOut)
+def update_visitor(
+    visitor_id: int,
+    data: VisitorUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    更新访客信息
+    
+    参数:
+        visitor_id: 访客ID
+        data: 访客更新信息
+--- Page 33 ---
+公建物业多项目管理应用系统 V1.0
+        
+    返回:
+        更新后的访客信息
+    """
+    try:
+        visitor = db.query(Visitor).filter(Visitor.id == visitor_id, Visitor.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not visitor:
+        raise HTTPException(status_code=404, detail="访客不存在")
+    
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(visitor, field, value)
+    
+    try:
+        db.commit()
+        db.refresh(visitor)
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"更新访客失败: {str(e)}")
+    
+    return visitor
+
+
+@router.delete("/{visitor_id}")
+def delete_visitor(
+    visitor_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    软删除访客记录
+    
+    参数:
+        visitor_id: 访客ID
+        
+    返回:
+        删除成功提示
+    """
+    try:
+        visitor = db.query(Visitor).filter(Visitor.id == visitor_id, Visitor.is_deleted == 0).first()
+    except SQLAlchemyError as e:
+        raise HTTPException(status_code=500, detail=f"数据库查询失败: {str(e)}")
+    
+    if not visitor:
+        raise HTTPException(status_code=404, detail="访客不存在")
+    
+    visitor.is_deleted = 1
+    
+--- Page 34 ---
+公建物业多项目管理应用系统 V1.0
+    try:
+        db.commit()
+    except SQLAlchemyError as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"删除访客失败: {str(e)}")
+    
+    return {"msg": "删除成功"}
+
+
+#======================================================================
+# 【第二部分：后端数据模型层 (ORM Model Layer) — SQLAlchemy 数据库映射】
+#======================================================================
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/models/__init__.py
+# 功能说明: 模型聚合导出：统一暴露所有ORM模型类
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from app.database import Base
+from app.models.user import User, Role, Permission, OperationLog
+from app.models.project import Company, Project, UserProject
+from app.models.work_order import WorkOrder, WorkOrderRecord
+from app.models.equipment import Equipment, MaintenancePlan, MaintenanceRecord
+from app.models.visitor import Visitor, Vehicle
+from app.models.fire import FireFacility, FireDrill
+from app.models.patrol import PatrolRoute, PatrolPoint, PatrolRecord
+
+__all__ = [
+    "Base",
+    "User", "Role", "Permission", "OperationLog",
+    "Company", "Project", "UserProject",
+    "WorkOrder", "WorkOrderRecord",
+    "Equipment", "MaintenancePlan", "MaintenanceRecord",
+    "Visitor", "Vehicle",
+    "FireFacility", "FireDrill",
+    "PatrolRoute", "PatrolPoint", "PatrolRecord",
+]
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/models/base.py
+# 功能说明: 模型基类：TimestampMixin时间戳、SoftDeleteMixin软删除
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from sqlalchemy import Column, Integer, DateTime, func
+from app.database import Base
+
+class TimestampMixin:
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
+
+--- Page 35 ---
+公建物业多项目管理应用系统 V1.0
+class SoftDeleteMixin:
+    is_deleted = Column(Integer, default=0, nullable=False)  # 0=正常, 1=已删除
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/models/user.py
+# 功能说明: 用户权限模型：User用户、Role角色、Permission权限、OperationLog操作日志
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text, ForeignKey, Table
+from sqlalchemy.orm import relationship
+from app.database import Base
+from app.models.base import TimestampMixin, SoftDeleteMixin
+
+# 角色-权限关联表
+role_permission = Table(
+    "role_permissions",
+    Base.metadata,
+    Column("role_id", Integer, ForeignKey("roles.id"), primary_key=True),
+    Column("permission_id", Integer, ForeignKey("permissions.id"), primary_key=True),
+)
+
+class Permission(Base, TimestampMixin):
+    __tablename__ = "permissions"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(50), nullable=False)
+    code = Column(String(50), unique=True, nullable=False)
+    module = Column(String(50), nullable=False)  # project/workorder/equipment/system...
+
+class Role(Base, TimestampMixin):
+    __tablename__ = "roles"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(50), nullable=False)
+    code = Column(String(50), unique=True, nullable=False)
+    description = Column(String(200))
+    permissions = relationship("Permission", secondary=role_permission, backref="roles")
+
+class User(Base, TimestampMixin, SoftDeleteMixin):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String(50), unique=True, nullable=False)
+    real_name = Column(String(50))
+    phone = Column(String(20))
+    email = Column(String(100))
+    password_hash = Column(String(255), nullable=False)
+    role_id = Column(Integer, ForeignKey("roles.id"), default=2)
+    is_active = Column(Boolean, default=True)
+    avatar = Column(String(255))
+    last_login = Column(DateTime)
+
+    role = relationship("Role", backref="users")
+--- Page 36 ---
+公建物业多项目管理应用系统 V1.0
+
+class OperationLog(Base):
+    __tablename__ = "operation_logs"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    action = Column(String(50), nullable=False)  # CREATE/UPDATE/DELETE/LOGIN/EXPORT
+    module = Column(String(50), nullable=False)
+    detail = Column(Text)
+    ip_address = Column(String(50))
+    created_at = Column(DateTime, nullable=False)
+
+    user = relationship("User", backref="logs")
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/models/project.py
+# 功能说明: 项目模型：Company公司、Project项目、UserProject用户项目关联
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from sqlalchemy import Column, Integer, String, Date, DateTime, Text, ForeignKey, JSON
+from sqlalchemy.orm import relationship
+from app.database import Base
+from app.models.base import TimestampMixin, SoftDeleteMixin
+
+class Company(Base, TimestampMixin):
+    __tablename__ = "companies"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(100), nullable=False)
+    address = Column(String(255))
+    contact_phone = Column(String(20))
+    logo = Column(String(255))
+
+class Project(Base, TimestampMixin, SoftDeleteMixin):
+    __tablename__ = "projects"
+    id = Column(Integer, primary_key=True, index=True)
+    company_id = Column(Integer, ForeignKey("companies.id"), default=1)
+    name = Column(String(100), nullable=False)
+    address = Column(String(255))
+    project_type = Column(String(50))  # 行政中心/文化场馆/学校/医院/其他
+    contract_start = Column(Date)
+    contract_end = Column(Date)
+    status = Column(String(20), default="运营中")  # 运营中/即将到期/已归档
+    manager_id = Column(Integer, ForeignKey("users.id"))
+    func_modules = Column(JSON, default=list)  # 启用的功能模块
+    area_size = Column(Integer)  # 建筑面积(平方米)
+    description = Column(Text)
+
+    manager = relationship("User", foreign_keys=[manager_id])
+
+class UserProject(Base):
+    __tablename__ = "user_projects"
+--- Page 37 ---
+公建物业多项目管理应用系统 V1.0
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    role_in_project = Column(String(50), default="成员")  # 项目经理/主管/成员
+    joined_at = Column(DateTime)
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/models/work_order.py
+# 功能说明: 工单模型：WorkOrder工单、WorkOrderRecord工单处理记录
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from sqlalchemy import Column, Integer, String, DateTime, Text, ForeignKey, JSON
+from sqlalchemy.orm import relationship
+from app.database import Base
+from app.models.base import TimestampMixin, SoftDeleteMixin
+
+class WorkOrder(Base, TimestampMixin, SoftDeleteMixin):
+    __tablename__ = "work_orders"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    order_no = Column(String(50), unique=True, nullable=False)
+    wo_type = Column(String(30), nullable=False)  # 维修/保洁/绿化/安保/消防/设备/其他
+    category = Column(String(50))  # 细分类型：弱电/强电/水电/土建...
+    title = Column(String(200), nullable=False)
+    description = Column(Text)
+    status = Column(String(20), default="待分配")  # 待分配/进行中/待验收/已完成/已关闭
+    priority = Column(String(10), default="中")  # 紧急/高/中/低
+    creator_id = Column(Integer, ForeignKey("users.id"))
+    assignee_id = Column(Integer, ForeignKey("users.id"))
+    source = Column(String(20), default="网页")  # 电话/扫码/网页/巡检/计划生成
+    location = Column(String(255))
+    images = Column(JSON, default=list)
+    completed_at = Column(DateTime)
+    rating = Column(Integer)  # 客户评价 1-5
+    rating_comment = Column(Text)
+    deadline = Column(DateTime)
+
+    project = relationship("Project", backref="work_orders")
+    creator = relationship("User", foreign_keys=[creator_id])
+    assignee = relationship("User", foreign_keys=[assignee_id])
+
+class WorkOrderRecord(Base):
+    __tablename__ = "work_order_records"
+    id = Column(Integer, primary_key=True, index=True)
+    work_order_id = Column(Integer, ForeignKey("work_orders.id"), nullable=False)
+    operator_id = Column(Integer, ForeignKey("users.id"))
+    action = Column(String(50), nullable=False)  # 创建/派单/开始处理/完成/验收/关闭
+    content = Column(Text)
+    images = Column(JSON, default=list)
+    created_at = Column(DateTime, nullable=False)
+--- Page 38 ---
+公建物业多项目管理应用系统 V1.0
+
+    work_order = relationship("WorkOrder", backref="records")
+    operator = relationship("User")
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/models/equipment.py
+# 功能说明: 设备模型：Equipment设备、MaintenancePlan维保计划、MaintenanceRecord维保记录
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from sqlalchemy import Column, Integer, String, Date, DateTime, Text, ForeignKey, JSON
+from sqlalchemy.orm import relationship
+from app.database import Base
+from app.models.base import TimestampMixin, SoftDeleteMixin
+
+class Equipment(Base, TimestampMixin, SoftDeleteMixin):
+    __tablename__ = "equipments"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    name = Column(String(100), nullable=False)
+    code = Column(String(50), nullable=False)
+    category = Column(String(30), nullable=False)  # 暖通/电梯/给排水/配电/消防/其他
+    brand = Column(String(50))
+    model = Column(String(50))
+    location = Column(String(255))
+    status = Column(String(20), default="正常")  # 正常/故障/维修中/报废
+    purchase_date = Column(Date)
+    warranty_end = Column(Date)
+    supplier = Column(String(100))
+    qr_code = Column(String(255))
+    params = Column(JSON, default=dict)  # 运行参数/规格
+    install_date = Column(Date)
+
+    project = relationship("Project", backref="equipments")
+
+class MaintenancePlan(Base, TimestampMixin):
+    __tablename__ = "maintenance_plans"
+    id = Column(Integer, primary_key=True, index=True)
+    equipment_id = Column(Integer, ForeignKey("equipments.id"), nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    plan_type = Column(String(20), nullable=False)  # 保养/检测/维修
+    frequency = Column(String(20), nullable=False)  # 每日/每周/每月/每季/每年
+    next_date = Column(Date, nullable=False)
+    last_date = Column(Date)
+    standard_sop = Column(Text)  # 标准作业指导书
+    status = Column(String(20), default="启用")  # 启用/暂停/完成
+
+    equipment = relationship("Equipment", backref="maintenance_plans")
+
+class MaintenanceRecord(Base):
+    __tablename__ = "maintenance_records"
+--- Page 39 ---
+公建物业多项目管理应用系统 V1.0
+    id = Column(Integer, primary_key=True, index=True)
+    maintenance_plan_id = Column(Integer, ForeignKey("maintenance_plans.id"))
+    equipment_id = Column(Integer, ForeignKey("equipments.id"), nullable=False)
+    operator_id = Column(Integer, ForeignKey("users.id"))
+    result = Column(String(20))  # 正常/异常/已修复
+    cost = Column(Integer)  # 费用(元)
+    content = Column(Text)
+    images = Column(JSON, default=list)
+    created_at = Column(DateTime, nullable=False)
+
+    plan = relationship("MaintenancePlan", backref="records")
+    equipment = relationship("Equipment")
+    operator = relationship("User")
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/models/visitor.py
+# 功能说明: 访客模型：Visitor访客、Vehicle车辆
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from sqlalchemy import Column, Integer, String, DateTime, Text, ForeignKey
+from sqlalchemy.orm import relationship
+from app.database import Base
+from app.models.base import TimestampMixin, SoftDeleteMixin
+
+class Visitor(Base, TimestampMixin, SoftDeleteMixin):
+    __tablename__ = "visitors"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    name = Column(String(50), nullable=False)
+    phone = Column(String(20))
+    id_card = Column(String(18))
+    visit_reason = Column(String(200))
+    visit_time = Column(DateTime)
+    leave_time = Column(DateTime)
+    status = Column(String(20), default="在访")  # 预约/在访/已离开/已取消
+    qr_code = Column(String(255))
+    host_user_id = Column(Integer, ForeignKey("users.id"))
+
+    project = relationship("Project", backref="visitors")
+    host = relationship("User")
+
+class Vehicle(Base, TimestampMixin, SoftDeleteMixin):
+    __tablename__ = "vehicles"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    plate_number = Column(String(20), nullable=False)
+    owner = Column(String(50))
+    phone = Column(String(20))
+    vehicle_type = Column(String(20), default="内部")  # 内部/临时/访客
+    valid_start = Column(DateTime)
+--- Page 40 ---
+公建物业多项目管理应用系统 V1.0
+    valid_end = Column(DateTime)
+    status = Column(String(20), default="正常")  # 正常/过期/禁用
+
+    project = relationship("Project", backref="vehicles")
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/models/fire.py
+# 功能说明: 消防模型：FireFacility消防设施、FireDrill消防演练
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from sqlalchemy import Column, Integer, String, Date, DateTime, Text, ForeignKey, JSON
+from sqlalchemy.orm import relationship
+from app.database import Base
+from app.models.base import TimestampMixin, SoftDeleteMixin
+
+class FireFacility(Base, TimestampMixin, SoftDeleteMixin):
+    __tablename__ = "fire_facilities"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    name = Column(String(100), nullable=False)
+    facility_type = Column(String(30), nullable=False)  # 灭火器/消防栓/喷淋/烟感/主机/其他
+    location = Column(String(255))
+    install_date = Column(Date)
+    last_check = Column(Date)
+    next_check = Column(Date)
+    status = Column(String(20), default="正常")  # 正常/待检/过期/故障
+    quantity = Column(Integer, default=1)
+
+    project = relationship("Project", backref="fire_facilities")
+
+class FireDrill(Base, TimestampMixin, SoftDeleteMixin):
+    __tablename__ = "fire_drills"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    title = Column(String(200), nullable=False)
+    drill_date = Column(Date, nullable=False)
+    participants = Column(Integer, default=0)
+    content = Column(Text)
+    images = Column(JSON, default=list)
+    summary = Column(Text)
+
+    project = relationship("Project", backref="fire_drills")
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/models/patrol.py
+# 功能说明: 巡更模型：PatrolRoute路线、PatrolPoint点位、PatrolRecord打卡记录
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from sqlalchemy import Column, Integer, String, DateTime, Text, ForeignKey, JSON
+from sqlalchemy.orm import relationship
+--- Page 41 ---
+公建物业多项目管理应用系统 V1.0
+from app.database import Base
+from app.models.base import TimestampMixin, SoftDeleteMixin
+
+class PatrolRoute(Base, TimestampMixin, SoftDeleteMixin):
+    """电子巡更路线"""
+    __tablename__ = "patrol_routes"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    name = Column(String(100), nullable=False)
+    description = Column(String(500))
+    status = Column(String(20), default="启用")  # 启用/停用
+
+    project = relationship("Project", backref="patrol_routes")
+    points = relationship("PatrolPoint", backref="route", cascade="all, delete-orphan")
+
+class PatrolPoint(Base, TimestampMixin, SoftDeleteMixin):
+    """巡更点位（NFC标签/二维码点位）"""
+    __tablename__ = "patrol_points"
+    id = Column(Integer, primary_key=True, index=True)
+    route_id = Column(Integer, ForeignKey("patrol_routes.id"), nullable=False)
+    name = Column(String(100), nullable=False)
+    nfc_tag = Column(String(100))  # NFC标签编号
+    location = Column(String(255))
+    sort_order = Column(Integer, default=0)
+
+    route = relationship("PatrolRoute", backref="points")
+
+class PatrolRecord(Base, TimestampMixin):
+    """巡更打卡记录"""
+    __tablename__ = "patrol_records"
+    id = Column(Integer, primary_key=True, index=True)
+    route_id = Column(Integer, ForeignKey("patrol_routes.id"), nullable=False)
+    point_id = Column(Integer, ForeignKey("patrol_points.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    check_time = Column(DateTime, nullable=False)
+    status = Column(String(20), default="正常")  # 正常/异常/漏检
+    abnormal_content = Column(Text)  # 异常上报内容
+    images = Column(JSON, default=list)  # 现场照片
+    remark = Column(Text)
+
+    route = relationship("PatrolRoute", backref="records")
+    point = relationship("PatrolPoint", backref="records")
+    user = relationship("User", backref="patrol_records")
+
+
+#======================================================================
+# 【第三部分：前端PC页面层 (Vue View Layer) — Vue3 + Element Plus 业务页面】
+#======================================================================
+
+# --------------------------------------------------------------------
+--- Page 42 ---
+公建物业多项目管理应用系统 V1.0
+# 文件路径: frontend/src/views/Layout.vue
+# 功能说明: PC端布局组件：侧边栏菜单、顶部面包屑、用户信息下拉
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<template>
+  <el-container class="layout">
+    <el-aside width="220px" class="aside">
+      <div class="logo">
+        <el-icon size="28" color="#fff"><OfficeBuilding /></el-icon>
+        <span>物业管理系统</span>
+      </div>
+      <el-menu :default-active="route.path" router class="menu" background-color="#001529" text-color="#bfcbd9" active-text-color="#409EFF">
+        <el-menu-item index="/dashboard">
+          <el-icon><DataLine /></el-icon>
+          <span>驾驶舱</span>
+        </el-menu-item>
+        <el-menu-item index="/projects">
+          <el-icon><OfficeBuilding /></el-icon>
+          <span>项目管理</span>
+        </el-menu-item>
+        <el-menu-item index="/work-orders">
+          <el-icon><Tickets /></el-icon>
+          <span>工单管理</span>
+        </el-menu-item>
+        <el-menu-item index="/equipment">
+          <el-icon><Tools /></el-icon>
+          <span>设备设施</span>
+        </el-menu-item>
+        <el-menu-item index="/users">
+          <el-icon><UserFilled /></el-icon>
+          <span>用户管理</span>
+        </el-menu-item>
+        <el-menu-item index="/security">
+          <el-icon><Shield /></el-icon>
+          <span>安保管理</span>
+        </el-menu-item>
+        <el-menu-item index="/fire">
+          <el-icon><FirstAidKit /></el-icon>
+          <span>消防管理</span>
+        </el-menu-item>
+        <el-menu-item index="/patrol">
+          <el-icon><MapLocation /></el-icon>
+          <span>巡更管理</span>
+        </el-menu-item>
+      </el-menu>
+    </el-aside>
+    <el-container>
+      <el-header class="header">
+        <div class="breadcrumb">
+          <span style="font-size:18px;font-weight:bold">{{ route.meta.title || '驾驶舱' }}</span>
+--- Page 43 ---
+公建物业多项目管理应用系统 V1.0
+        </div>
+        <div class="user">
+          <el-dropdown @command="handleCommand">
+            <span class="el-dropdown-link">
+              {{ userStore.userInfo.real_name || userStore.userInfo.username }}
+              <el-icon class="el-icon--right"><arrow-down /></el-icon>
+            </span>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="logout">退出登录</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </div>
+      </el-header>
+      <el-main class="main">
+        <router-view />
+      </el-main>
+    </el-container>
+  </el-container>
+</template>
+
+<script setup>
+import { useRoute, useRouter } from 'vue-router'
+import { useUserStore } from '../stores/user'
+
+const route = useRoute()
+const router = useRouter()
+const userStore = useUserStore()
+
+const handleCommand = (cmd) => {
+  if (cmd === 'logout') {
+    userStore.logout()
+    router.push('/login')
+  }
+}
+</script>
+
+<style scoped>
+.layout { height: 100vh; }
+.aside { background: #001529; color: #fff; }
+.logo { height: 60px; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 18px; font-weight: bold; border-bottom: 1px solid rgba(255,255,255,0.1); }
+.menu { border-right: none; }
+.header { background: #fff; display: flex; align-items: center; justify-content: space-between; box-shadow: 0 1px 4px rgba(0,0,0,0.08); z-index: 10; }
+.user { cursor: pointer; color: #606266; }
+.main { background: #f0f2f5; padding: 20px; overflow-y: auto; }
+</style>
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/views/Login.vue
+--- Page 44 ---
+公建物业多项目管理应用系统 V1.0
+# 功能说明: PC端登录页：表单校验、JWT存储、路由跳转
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<template>
+  <div class="login-page">
+    <el-card class="login-box" shadow="always">
+      <div class="title">公建物业多项目管理系统</div>
+      <el-form :model="form" :rules="rules" ref="formRef" @keyup.enter="handleLogin">
+        <el-form-item prop="username">
+          <el-input v-model="form.username" placeholder="用户名" prefix-icon="User" size="large" />
+        </el-form-item>
+        <el-form-item prop="password">
+          <el-input v-model="form.password" type="password" placeholder="密码" prefix-icon="Lock" size="large" show-password />
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" size="large" style="width:100%" :loading="loading" @click="handleLogin">登录</el-button>
+        </el-form-item>
+      </el-form>
+      <div class="tip">默认账号: admin / admin123</div>
+    </el-card>
+  </div>
+</template>
+
+<script setup>
+import { ref, reactive } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { useUserStore } from '../stores/user'
+import { login } from '../api/auth'
+
+const router = useRouter()
+const userStore = useUserStore()
+const formRef = ref()
+const loading = ref(false)
+const form = reactive({ username: '', password: '' })
+const rules = {
+  username: [{ required: true, message: '请输入用户名', trigger: 'blur' }],
+  password: [{ required: true, message: '请输入密码', trigger: 'blur' }],
+}
+
+const handleLogin = async () => {
+  await formRef.value.validate()
+  loading.value = true
+  try {
+    const res = await login(form)
+    userStore.setToken(res.access_token)
+    userStore.setUserInfo(res.user)
+    ElMessage.success('登录成功')
+    router.push('/dashboard')
+  } finally {
+--- Page 45 ---
+公建物业多项目管理应用系统 V1.0
+    loading.value = false
+  }
+}
+</script>
+
+<style scoped>
+.login-page {
+  height: 100vh;
+  background: linear-gradient(135deg, #1e3c72 0%, #2a5298 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.login-box {
+  width: 420px;
+  padding: 20px;
+}
+.title {
+  text-align: center;
+  font-size: 22px;
+  font-weight: bold;
+  margin-bottom: 30px;
+  color: #303133;
+}
+.tip {
+  text-align: center;
+  color: #909399;
+  font-size: 12px;
+  margin-top: 10px;
+}
+</style>
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/views/dashboard/Index.vue
+# 功能说明: 驾驶舱页面：KPI卡片、ECharts趋势图、饼图、项目健康度表格
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<template>
+  <div class="dashboard">
+    <el-row :gutter="16">
+      <el-col :span="4" v-for="item in kpiCards" :key="item.title">
+        <el-card shadow="hover" :body-style="{padding:'20px'}">
+          <div class="kpi-title">{{ item.title }}</div>
+          <div class="kpi-value" :style="{color: item.alert ? '#f56c6c' : '#303133'}">
+            {{ item.value }}<span class="kpi-unit">{{ item.unit }}</span>
+          </div>
+        </el-card>
+      </el-col>
+    </el-row>
+
+--- Page 46 ---
+公建物业多项目管理应用系统 V1.0
+    <el-row :gutter="16" style="margin-top:16px">
+      <el-col :span="16">
+        <el-card shadow="hover">
+          <template #header><span>近7天工单趋势</span></template>
+          <v-chart class="chart" :option="trendOption" autoresize />
+        </el-card>
+      </el-col>
+      <el-col :span="8">
+        <el-card shadow="hover">
+          <template #header><span>工单类型分布</span></template>
+          <v-chart class="chart" :option="typeOption" autoresize />
+        </el-card>
+      </el-col>
+    </el-row>
+
+    <el-row :gutter="16" style="margin-top:16px">
+      <el-col :span="8">
+        <el-card shadow="hover">
+          <template #header><span>设备状态分布</span></template>
+          <v-chart class="chart" :option="eqOption" autoresize />
+        </el-card>
+      </el-col>
+      <el-col :span="16">
+        <el-card shadow="hover">
+          <template #header><span>项目健康度（工单完成率）</span></template>
+          <el-table :data="projectHealth" size="small" empty-text="暂无数据">
+            <el-table-column prop="name" label="项目名称" />
+            <el-table-column prop="completion_rate" label="完成率">
+              <template #default="{row}">
+                <el-progress :percentage="row.completion_rate" :color="getHealthColor(row.completion_rate)" />
+              </template>
+            </el-table-column>
+            <el-table-column prop="status" label="状态">
+              <template #default="{row}">
+                <el-tag size="small" :type="row.status==='运营中'?'success':'warning'">{{ row.status }}</el-tag>
+              </template>
+            </el-table-column>
+          </el-table>
+        </el-card>
+      </el-col>
+    </el-row>
+  </div>
+</template>
+
+<script setup>
+import { ref, onMounted } from 'vue'
+import { use } from 'echarts/core'
+import { CanvasRenderer } from 'echarts/renderers'
+import { LineChart, PieChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components'
+--- Page 47 ---
+公建物业多项目管理应用系统 V1.0
+import VChart from 'vue-echarts'
+import { getOverview } from '../../api/dashboard'
+
+use([CanvasRenderer, LineChart, PieChart, GridComponent, TooltipComponent, LegendComponent])
+
+const kpiCards = ref([])
+const projectHealth = ref([])
+const trendOption = ref({})
+const typeOption = ref({})
+const eqOption = ref({})
+
+const getHealthColor = (v) => {
+  if (v >= 90) return '#67c23a'
+  if (v >= 70) return '#e6a23c'
+  return '#f56c6c'
+}
+
+const load = async () => {
+  try {
+    const data = await getOverview()
+    kpiCards.value = data.kpi_cards || []
+    projectHealth.value = data.project_health || []
+
+    trendOption.value = {
+      tooltip: { trigger: 'axis' },
+      xAxis: { type: 'category', data: data.work_order_trend?.categories || [] },
+      yAxis: { type: 'value' },
+      series: [{
+        data: data.work_order_trend?.data || [],
+        type: 'line',
+        smooth: true,
+        areaStyle: { color: 'rgba(64,158,255,0.15)' },
+        itemStyle: { color: '#409EFF' }
+      }]
+    }
+
+    typeOption.value = {
+      tooltip: { trigger: 'item' },
+      legend: { bottom: 0, left: 'center' },
+      series: [{
+        type: 'pie',
+        radius: ['40%', '70%'],
+        avoidLabelOverlap: false,
+        label: { show: false },
+        data: data.work_order_by_type || []
+      }]
+    }
+
+    eqOption.value = {
+      tooltip: { trigger: 'item' },
+--- Page 48 ---
+公建物业多项目管理应用系统 V1.0
+      series: [{
+        type: 'pie',
+        radius: '65%',
+        data: data.equipment_status || [],
+        label: { formatter: '{b}: {c} ({d}%)' }
+      }]
+    }
+  } catch (e) {
+    ElMessage.error('加载驾驶舱数据失败：' + (e.response?.data?.detail || e.message))
+  }
+}
+
+onMounted(load)
+</script>
+
+<style scoped>
+.kpi-title { font-size: 14px; color: #909399; margin-bottom: 8px; }
+.kpi-value { font-size: 28px; font-weight: bold; }
+.kpi-unit { font-size: 14px; margin-left: 4px; color: #606266; }
+.chart { height: 300px; }
+</style>
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/views/project/Index.vue
+# 功能说明: 项目管理页面：条件查询、表格展示、弹窗编辑、模块启用
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<template>
+  <div>
+    <el-card shadow="never">
+      <el-form :inline="true" :model="searchForm">
+        <el-form-item label="项目名称">
+          <el-input v-model="searchForm.keyword" placeholder="搜索项目" clearable />
+        </el-form-item>
+        <el-form-item label="状态">
+          <el-select v-model="searchForm.status" placeholder="全部" clearable>
+            <el-option label="运营中" value="运营中" />
+            <el-option label="即将到期" value="即将到期" />
+            <el-option label="已归档" value="已归档" />
+          </el-select>
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" @click="loadData">查询</el-button>
+          <el-button type="success" @click="openDialog()">新建项目</el-button>
+        </el-form-item>
+      </el-form>
+
+      <el-table :data="list" v-loading="loading" border empty-text="暂无数据">
+        <el-table-column prop="name" label="项目名称" min-width="150" />
+        <el-table-column prop="project_type" label="类型" width="100" />
+--- Page 49 ---
+公建物业多项目管理应用系统 V1.0
+        <el-table-column prop="address" label="地址" min-width="180" show-overflow-tooltip />
+        <el-table-column prop="contract_start" label="合同开始" width="110" />
+        <el-table-column prop="contract_end" label="合同结束" width="110" />
+        <el-table-column prop="status" label="状态" width="90">
+          <template #default="{row}">
+            <el-tag :type="row.status==='运营中'?'success':row.status==='即将到期'?'warning':'info'">{{ row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="area_size" label="建筑面积" width="100">
+          <template #default="{row}">{{ row.area_size }}㎡</template>
+        </el-table-column>
+        <el-table-column label="操作" width="160" fixed="right">
+          <template #default="{row}">
+            <el-button link type="primary" @click="openDialog(row)">编辑</el-button>
+            <el-popconfirm title="确认删除？" @confirm="handleDelete(row.id)">
+              <template #reference><el-button link type="danger">删除</el-button></template>
+            </el-popconfirm>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-dialog v-model="dialogVisible" :title="form.id ? '编辑项目' : '新建项目'" width="600px">
+      <el-form :model="form" :rules="rules" ref="formRef" label-width="100px">
+        <el-form-item label="项目名称" prop="name"><el-input v-model="form.name" /></el-form-item>
+        <el-form-item label="项目类型" prop="project_type">
+          <el-select v-model="form.project_type" style="width:100%">
+            <el-option label="行政中心" value="行政中心" />
+            <el-option label="文化场馆" value="文化场馆" />
+            <el-option label="学校" value="学校" />
+            <el-option label="医院" value="医院" />
+            <el-option label="其他" value="其他" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="地址" prop="address"><el-input v-model="form.address" /></el-form-item>
+        <el-form-item label="合同开始"><el-date-picker v-model="form.contract_start" type="date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
+        <el-form-item label="合同结束"><el-date-picker v-model="form.contract_end" type="date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
+        <el-form-item label="建筑面积"><el-input-number v-model="form.area_size" :min="0" style="width:100%" /></el-form-item>
+        <el-form-item label="启用模块">
+          <el-checkbox-group v-model="form.func_modules">
+            <el-checkbox label="维修" />
+            <el-checkbox label="保洁" />
+            <el-checkbox label="安保" />
+            <el-checkbox label="消防" />
+            <el-checkbox label="设备" />
+            <el-checkbox label="绿化" />
+          </el-checkbox-group>
+        </el-form-item>
+        <el-form-item label="备注"><el-input v-model="form.description" type="textarea" :rows="3" /></el-form-item>
+      </el-form>
+--- Page 50 ---
+公建物业多项目管理应用系统 V1.0
+      <template #footer>
+        <el-button @click="dialogVisible=false">取消</el-button>
+        <el-button type="primary" @click="handleSave" :loading="saveLoading">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { ref, reactive, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
+import { getProjects, createProject, updateProject, deleteProject } from '../../api/project'
+
+const loading = ref(false)
+const list = ref([])
+const searchForm = reactive({ keyword: '', status: '' })
+const dialogVisible = ref(false)
+const formRef = ref()
+const form = reactive({ id: null, name: '', project_type: '行政中心', address: '', contract_start: '', contract_end: '', area_size: 0, func_modules: ['维修','保洁','安保','消防','设备'], description: '' })
+const rules = {
+  name: [{ required: true, message: '请输入项目名称', trigger: 'blur' }],
+  project_type: [{ required: true, message: '请选择项目类型', trigger: 'change' }],
+  address: [{ required: true, message: '请输入地址', trigger: 'blur' }],
+}
+const saveLoading = ref(false)
+
+const loadData = async () => {
+  loading.value = true
+  try {
+    const res = await getProjects(searchForm)
+    list.value = res || []
+  } catch (e) {
+    ElMessage.error('加载项目数据失败：' + (e.response?.data?.detail || e.message))
+    list.value = []
+  } finally {
+    loading.value = false
+  }
+}
+
+const openDialog = (row) => {
+  if (row) {
+    Object.assign(form, JSON.parse(JSON.stringify(row)))
+  } else {
+    Object.assign(form, { id: null, name: '', project_type: '行政中心', address: '', contract_start: '', contract_end: '', area_size: 0, func_modules: ['维修','保洁','安保','消防','设备'], description: '' })
+  }
+  dialogVisible.value = true
+}
+
+const handleSave = async () => {
+  const valid = await formRef.value.validate().catch(() => false)
+--- Page 51 ---
+公建物业多项目管理应用系统 V1.0
+  if (!valid) return
+  saveLoading.value = true
+  try {
+    if (form.id) {
+      await updateProject(form.id, form)
+      ElMessage.success('更新成功')
+    } else {
+      await createProject(form)
+      ElMessage.success('创建成功')
+    }
+    dialogVisible.value = false
+    loadData()
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e.response?.data?.detail || e.message))
+  } finally {
+    saveLoading.value = false
+  }
+}
+
+const handleDelete = async (id) => {
+  await deleteProject(id)
+  ElMessage.success('删除成功')
+  loadData()
+}
+
+onMounted(loadData)
+</script>
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/views/workorder/Index.vue
+# 功能说明: 工单管理页面：多条件筛选、状态标签、优先级标识、工单流转
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<template>
+  <div>
+    <el-card shadow="never">
+      <el-form :inline="true" :model="searchForm">
+        <el-form-item label="工单类型">
+          <el-select v-model="searchForm.wo_type" placeholder="全部" clearable style="width:120px">
+            <el-option label="维修" value="维修" />
+            <el-option label="保洁" value="保洁" />
+            <el-option label="绿化" value="绿化" />
+            <el-option label="安保" value="安保" />
+            <el-option label="消防" value="消防" />
+            <el-option label="设备" value="设备" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="状态">
+          <el-select v-model="searchForm.status" placeholder="全部" clearable style="width:120px">
+            <el-option label="待分配" value="待分配" />
+--- Page 52 ---
+公建物业多项目管理应用系统 V1.0
+            <el-option label="进行中" value="进行中" />
+            <el-option label="已完成" value="已完成" />
+            <el-option label="已关闭" value="已关闭" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="关键词"><el-input v-model="searchForm.keyword" placeholder="标题/单号" clearable /></el-form-item>
+        <el-form-item>
+          <el-button type="primary" @click="loadData">查询</el-button>
+          <el-button type="success" @click="openDialog()">新建工单</el-button>
+        </el-form-item>
+      </el-form>
+
+      <el-table :data="list" v-loading="loading" border empty-text="暂无数据">
+        <el-table-column prop="order_no" label="工单编号" width="160" />
+        <el-table-column prop="title" label="标题" min-width="180" show-overflow-tooltip />
+        <el-table-column prop="wo_type" label="类型" width="80" />
+        <el-table-column prop="category" label="分类" width="100" />
+        <el-table-column prop="priority" label="优先级" width="80">
+          <template #default="{row}">
+            <el-tag size="small" :type="row.priority==='紧急'?'danger':row.priority==='高'?'warning':'info'">{{ row.priority }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="status" label="状态" width="90">
+          <template #default="{row}">
+            <el-tag size="small" :type="statusType[row.status]">{{ row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="source" label="来源" width="80" />
+        <el-table-column prop="created_at" label="创建时间" width="160" />
+        <el-table-column label="操作" width="140" fixed="right">
+          <template #default="{row}">
+            <el-button link type="primary" @click="openDialog(row)">编辑</el-button>
+            <el-button link type="danger" @click="handleDelete(row.id)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-dialog v-model="dialogVisible" :title="form.id?'编辑工单':'新建工单'" width="600px">
+      <el-form :model="form" :rules="rules" ref="formRef" label-width="100px">
+        <el-form-item label="项目" prop="project_id">
+          <el-select v-model="form.project_id" style="width:100%">
+            <el-option v-for="p in projects" :key="p.id" :label="p.name" :value="p.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="工单类型" prop="wo_type">
+          <el-select v-model="form.wo_type" style="width:100%">
+            <el-option label="维修" value="维修" />
+            <el-option label="保洁" value="保洁" />
+            <el-option label="绿化" value="绿化" />
+--- Page 53 ---
+公建物业多项目管理应用系统 V1.0
+            <el-option label="安保" value="安保" />
+            <el-option label="消防" value="消防" />
+            <el-option label="设备" value="设备" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="分类"><el-input v-model="form.category" placeholder="如：强电/弱电/日常保洁" /></el-form-item>
+        <el-form-item label="标题" prop="title"><el-input v-model="form.title" /></el-form-item>
+        <el-form-item label="描述"><el-input v-model="form.description" type="textarea" :rows="3" /></el-form-item>
+        <el-form-item label="优先级">
+          <el-radio-group v-model="form.priority">
+            <el-radio-button label="紧急" />
+            <el-radio-button label="高" />
+            <el-radio-button label="中" />
+            <el-radio-button label="低" />
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="状态" v-if="form.id">
+          <el-select v-model="form.status" style="width:100%">
+            <el-option label="待分配" value="待分配" />
+            <el-option label="进行中" value="进行中" />
+            <el-option label="已完成" value="已完成" />
+            <el-option label="已关闭" value="已关闭" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="位置"><el-input v-model="form.location" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dialogVisible=false">取消</el-button>
+        <el-button type="primary" @click="handleSave" :loading="saveLoading">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { ref, reactive, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
+import { getWorkOrders, createWorkOrder, updateWorkOrder, deleteWorkOrder } from '../../api/workorder'
+import { getProjects } from '../../api/project'
+
+const loading = ref(false)
+const list = ref([])
+const projects = ref([])
+const searchForm = reactive({ wo_type: '', status: '', keyword: '' })
+const dialogVisible = ref(false)
+const formRef = ref()
+const form = reactive({ id: null, project_id: '', wo_type: '维修', category: '', title: '', description: '', priority: '中', status: '待分配', location: '' })
+const rules = {
+  project_id: [{ required: true, message: '请选择项目', trigger: 'change' }],
+  wo_type: [{ required: true, message: '请选择工单类型', trigger: 'change' }],
+--- Page 54 ---
+公建物业多项目管理应用系统 V1.0
+  title: [{ required: true, message: '请输入标题', trigger: 'blur' }],
+}
+const statusType = { '待分配': 'info', '进行中': 'primary', '待验收': 'warning', '已完成': 'success', '已关闭': '' }
+const saveLoading = ref(false)
+
+const loadData = async () => {
+  loading.value = true
+  try {
+    const res = await getWorkOrders(searchForm)
+    list.value = res || []
+  } catch (e) {
+    ElMessage.error('加载工单数据失败：' + (e.response?.data?.detail || e.message))
+    list.value = []
+  } finally {
+    loading.value = false
+  }
+}
+
+const loadProjects = async () => {
+  projects.value = await getProjects({})
+}
+
+const openDialog = (row) => {
+  if (row) {
+    Object.assign(form, JSON.parse(JSON.stringify(row)))
+  } else {
+    Object.assign(form, { id: null, project_id: projects.value[0]?.id || '', wo_type: '维修', category: '', title: '', description: '', priority: '中', status: '待分配', location: '' })
+  }
+  dialogVisible.value = true
+}
+
+const handleSave = async () => {
+  const valid = await formRef.value.validate().catch(() => false)
+  if (!valid) return
+  saveLoading.value = true
+  try {
+    if (form.id) {
+      await updateWorkOrder(form.id, form)
+      ElMessage.success('更新成功')
+    } else {
+      await createWorkOrder(form)
+      ElMessage.success('创建成功')
+    }
+    dialogVisible.value = false
+    loadData()
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e.response?.data?.detail || e.message))
+  } finally {
+    saveLoading.value = false
+  }
+--- Page 55 ---
+公建物业多项目管理应用系统 V1.0
+}
+
+const handleDelete = async (id) => {
+  await deleteWorkOrder(id)
+  ElMessage.success('删除成功')
+  loadData()
+}
+
+onMounted(() => { loadProjects(); loadData() })
+</script>
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/views/equipment/Index.vue
+# 功能说明: 设备设施页面：分类与状态筛选、设备登记、保修管理
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<template>
+  <div>
+    <el-card shadow="never">
+      <el-form :inline="true" :model="searchForm">
+        <el-form-item label="设备类别">
+          <el-select v-model="searchForm.category" placeholder="全部" clearable style="width:120px">
+            <el-option label="暖通" value="暖通" />
+            <el-option label="电梯" value="电梯" />
+            <el-option label="给排水" value="给排水" />
+            <el-option label="配电" value="配电" />
+            <el-option label="消防" value="消防" />
+            <el-option label="其他" value="其他" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="状态">
+          <el-select v-model="searchForm.status" placeholder="全部" clearable style="width:120px">
+            <el-option label="正常" value="正常" />
+            <el-option label="故障" value="故障" />
+            <el-option label="维修中" value="维修中" />
+            <el-option label="报废" value="报废" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="关键词"><el-input v-model="searchForm.keyword" placeholder="名称/编号" clearable /></el-form-item>
+        <el-form-item>
+          <el-button type="primary" @click="loadData">查询</el-button>
+          <el-button type="success" @click="openDialog()">登记设备</el-button>
+        </el-form-item>
+      </el-form>
+
+      <el-table :data="list" v-loading="loading" border empty-text="暂无数据">
+        <el-table-column prop="code" label="设备编号" width="120" />
+        <el-table-column prop="name" label="设备名称" min-width="150" />
+        <el-table-column prop="category" label="类别" width="90" />
+        <el-table-column prop="brand" label="品牌" width="100" />
+--- Page 56 ---
+公建物业多项目管理应用系统 V1.0
+        <el-table-column prop="model" label="型号" width="100" />
+        <el-table-column prop="location" label="安装位置" min-width="140" />
+        <el-table-column prop="status" label="状态" width="80">
+          <template #default="{row}">
+            <el-tag size="small" :type="row.status==='正常'?'success':row.status==='故障'?'danger':'warning'">{{ row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="warranty_end" label="保修到期" width="110" />
+        <el-table-column label="操作" width="140" fixed="right">
+          <template #default="{row}">
+            <el-button link type="primary" @click="openDialog(row)">编辑</el-button>
+            <el-button link type="danger" @click="handleDelete(row.id)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-dialog v-model="dialogVisible" :title="form.id?'编辑设备':'登记设备'" width="600px">
+      <el-form :model="form" :rules="rules" ref="formRef" label-width="100px">
+        <el-form-item label="项目" prop="project_id">
+          <el-select v-model="form.project_id" style="width:100%">
+            <el-option v-for="p in projects" :key="p.id" :label="p.name" :value="p.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="设备名称" prop="name"><el-input v-model="form.name" /></el-form-item>
+        <el-form-item label="设备编号" prop="code"><el-input v-model="form.code" /></el-form-item>
+        <el-form-item label="类别" prop="category">
+          <el-select v-model="form.category" style="width:100%">
+            <el-option label="暖通" value="暖通" />
+            <el-option label="电梯" value="电梯" />
+            <el-option label="给排水" value="给排水" />
+            <el-option label="配电" value="配电" />
+            <el-option label="消防" value="消防" />
+            <el-option label="其他" value="其他" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="品牌"><el-input v-model="form.brand" /></el-form-item>
+        <el-form-item label="型号"><el-input v-model="form.model" /></el-form-item>
+        <el-form-item label="安装位置"><el-input v-model="form.location" /></el-form-item>
+        <el-form-item label="状态">
+          <el-radio-group v-model="form.status">
+            <el-radio-button label="正常" />
+            <el-radio-button label="故障" />
+            <el-radio-button label="维修中" />
+            <el-radio-button label="报废" />
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="保修到期"><el-date-picker v-model="form.warranty_end" type="date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
+        <el-form-item label="供应商"><el-input v-model="form.supplier" /></el-form-item>
+      </el-form>
+--- Page 57 ---
+公建物业多项目管理应用系统 V1.0
+      <template #footer>
+        <el-button @click="dialogVisible=false">取消</el-button>
+        <el-button type="primary" @click="handleSave" :loading="saveLoading">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { ref, reactive, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
+import { getEquipment, createEquipment, updateEquipment, deleteEquipment } from '../../api/equipment'
+import { getProjects } from '../../api/project'
+
+const loading = ref(false)
+const list = ref([])
+const projects = ref([])
+const searchForm = reactive({ category: '', status: '', keyword: '' })
+const dialogVisible = ref(false)
+const formRef = ref()
+const form = reactive({ id: null, project_id: '', name: '', code: '', category: '暖通', brand: '', model: '', location: '', status: '正常', warranty_end: '', supplier: '' })
+const rules = {
+  project_id: [{ required: true, message: '请选择项目', trigger: 'change' }],
+  name: [{ required: true, message: '请输入设备名称', trigger: 'blur' }],
+  code: [{ required: true, message: '请输入设备编号', trigger: 'blur' }],
+  category: [{ required: true, message: '请选择类别', trigger: 'change' }],
+}
+const saveLoading = ref(false)
+
+const loadData = async () => {
+  loading.value = true
+  try {
+    const res = await getEquipment(searchForm)
+    list.value = res || []
+  } catch (e) {
+    ElMessage.error('加载设备数据失败：' + (e.response?.data?.detail || e.message))
+    list.value = []
+  } finally {
+    loading.value = false
+  }
+}
+const loadProjects = async () => { projects.value = await getProjects({}) }
+
+const openDialog = (row) => {
+  if (row) Object.assign(form, JSON.parse(JSON.stringify(row)))
+  else Object.assign(form, { id: null, project_id: projects.value[0]?.id || '', name: '', code: '', category: '暖通', brand: '', model: '', location: '', status: '正常', warranty_end: '', supplier: '' })
+  dialogVisible.value = true
+}
+
+const handleSave = async () => {
+--- Page 58 ---
+公建物业多项目管理应用系统 V1.0
+  const valid = await formRef.value.validate().catch(() => false)
+  if (!valid) return
+  saveLoading.value = true
+  try {
+    if (form.id) {
+      await updateEquipment(form.id, form)
+      ElMessage.success('更新成功')
+    } else {
+      await createEquipment(form)
+      ElMessage.success('创建成功')
+    }
+    dialogVisible.value = false
+    loadData()
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e.response?.data?.detail || e.message))
+  } finally {
+    saveLoading.value = false
+  }
+}
+const handleDelete = async (id) => { await deleteEquipment(id); ElMessage.success('删除成功'); loadData() }
+
+onMounted(() => { loadProjects(); loadData() })
+</script>
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/views/system/User.vue
+# 功能说明: 用户管理页面：关键词搜索、角色分配、状态开关、批量操作
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<template>
+  <div>
+    <el-card shadow="never">
+      <el-form :inline="true" :model="searchForm">
+        <el-form-item label="关键词"><el-input v-model="searchForm.keyword" placeholder="用户名/姓名" clearable /></el-form-item>
+        <el-form-item><el-button type="primary" @click="loadData">查询</el-button><el-button type="success" @click="openDialog()">新建用户</el-button></el-form-item>
+      </el-form>
+      <el-table :data="list" v-loading="loading" border empty-text="暂无数据">
+        <el-table-column prop="username" label="用户名" width="120" />
+        <el-table-column prop="real_name" label="姓名" width="120" />
+        <el-table-column prop="phone" label="手机" width="130" />
+        <el-table-column prop="email" label="邮箱" min-width="160" />
+        <el-table-column prop="role.name" label="角色" width="110" />
+        <el-table-column prop="is_active" label="状态" width="80">
+          <template #default="{row}"><el-tag :type="row.is_active?'success':'info'">{{ row.is_active?'正常':'禁用' }}</el-tag></template>
+        </el-table-column>
+        <el-table-column prop="created_at" label="创建时间" width="160" />
+        <el-table-column label="操作" width="140" fixed="right">
+          <template #default="{row}">
+            <el-button link type="primary" @click="openDialog(row)">编辑</el-button>
+            <el-button link type="danger" @click="handleDelete(row.id)">删除</el-button>
+--- Page 59 ---
+公建物业多项目管理应用系统 V1.0
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-dialog v-model="dialogVisible" :title="form.id?'编辑用户':'新建用户'" width="500px">
+      <el-form :model="form" :rules="rules" ref="formRef" label-width="80px">
+        <el-form-item label="用户名" prop="username"><el-input v-model="form.username" :disabled="!!form.id" /></el-form-item>
+        <el-form-item label="姓名" prop="real_name"><el-input v-model="form.real_name" /></el-form-item>
+        <el-form-item label="手机" prop="phone"><el-input v-model="form.phone" /></el-form-item>
+        <el-form-item label="邮箱"><el-input v-model="form.email" /></el-form-item>
+        <el-form-item label="角色" prop="role_id">
+          <el-select v-model="form.role_id" style="width:100%">
+            <el-option v-for="r in roles" :key="r.id" :label="r.name" :value="r.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="密码" prop="password" v-if="!form.id"><el-input v-model="form.password" type="password" show-password /></el-form-item>
+        <el-form-item label="状态">
+          <el-switch v-model="form.is_active" active-text="正常" inactive-text="禁用" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dialogVisible=false">取消</el-button>
+        <el-button type="primary" @click="handleSave" :loading="saveLoading">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { ref, reactive, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
+import { getUsers, createUser, updateUser, deleteUser, getRoles } from '../../api/user'
+
+const loading = ref(false)
+const list = ref([])
+const roles = ref([])
+const searchForm = reactive({ keyword: '' })
+const dialogVisible = ref(false)
+const formRef = ref()
+const form = reactive({ id: null, username: '', real_name: '', phone: '', email: '', role_id: 2, password: '', is_active: true })
+const rules = {
+  username: [{ required: true, message: '请输入用户名', trigger: 'blur' }],
+  real_name: [{ required: true, message: '请输入姓名', trigger: 'blur' }],
+  phone: [{ required: true, message: '请输入手机', trigger: 'blur' }],
+  role_id: [{ required: true, message: '请选择角色', trigger: 'change' }],
+  password: [{ required: true, message: '请输入密码', trigger: 'blur' }],
+}
+const saveLoading = ref(false)
+
+--- Page 60 ---
+公建物业多项目管理应用系统 V1.0
+const loadData = async () => {
+  loading.value = true
+  try {
+    list.value = await getUsers(searchForm) || []
+  } catch (e) {
+    ElMessage.error('加载用户数据失败：' + (e.response?.data?.detail || e.message))
+    list.value = []
+  } finally {
+    loading.value = false
+  }
+}
+const loadRoles = async () => { roles.value = await getRoles() }
+
+const openDialog = (row) => {
+  if (row) Object.assign(form, JSON.parse(JSON.stringify(row)), { password: '' })
+  else Object.assign(form, { id: null, username: '', real_name: '', phone: '', email: '', role_id: 2, password: '', is_active: true })
+  dialogVisible.value = true
+}
+
+const handleSave = async () => {
+  const valid = await formRef.value.validate().catch(() => false)
+  if (!valid) return
+  saveLoading.value = true
+  try {
+    if (form.id) {
+      await updateUser(form.id, form)
+      ElMessage.success('更新成功')
+    } else {
+      await createUser(form)
+      ElMessage.success('创建成功')
+    }
+    dialogVisible.value = false
+    loadData()
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e.response?.data?.detail || e.message))
+  } finally {
+    saveLoading.value = false
+  }
+}
+const handleDelete = async (id) => { await deleteUser(id); ElMessage.success('删除成功'); loadData() }
+
+onMounted(() => { loadRoles(); loadData() })
+</script>
+
+
+#======================================================================
+# 【第四部分：前端API与基础层 (API & Infrastructure) — 请求封装、路由、状态管理】
+#======================================================================
+
+# --------------------------------------------------------------------
+--- Page 61 ---
+公建物业多项目管理应用系统 V1.0
+# 文件路径: frontend/src/main.js
+# 功能说明: 前端入口：Vue3实例、Pinia、ElementPlus、图标库注册
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+import { createApp } from 'vue'
+import { createPinia } from 'pinia'
+import ElementPlus from 'element-plus'
+import 'element-plus/dist/index.css'
+import * as ElementPlusIconsVue from '@element-plus/icons-vue'
+import App from './App.vue'
+import router from './router'
+
+const app = createApp(App)
+app.use(createPinia())
+app.use(router)
+app.use(ElementPlus)
+
+for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
+  app.component(key, component)
+}
+
+app.mount('#app')
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/App.vue
+# 功能说明: 根组件：全局样式、路由视图容器
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<template>
+  <router-view />
+</template>
+
+<script setup>
+</script>
+
+<style>
+html, body, #app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: 'Helvetica Neue', Helvetica, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', Arial, sans-serif;
+}
+</style>
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/router/index.js
+# 功能说明: 前端路由：页面路由表、懒加载、导航守卫Token校验
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+import { createRouter, createWebHistory } from 'vue-router'
+--- Page 62 ---
+公建物业多项目管理应用系统 V1.0
+import { useUserStore } from '../stores/user'
+
+const routes = [
+  { path: '/login', name: 'Login', component: () => import('../views/Login.vue') },
+  {
+    path: '/',
+    component: () => import('../views/Layout.vue'),
+    redirect: '/dashboard',
+    children: [
+      { path: 'dashboard', name: 'Dashboard', component: () => import('../views/dashboard/Index.vue'), meta: { title: '驾驶舱' } },
+      { path: 'projects', name: 'Projects', component: () => import('../views/project/Index.vue'), meta: { title: '项目管理' } },
+      { path: 'work-orders', name: 'WorkOrders', component: () => import('../views/workorder/Index.vue'), meta: { title: '工单管理' } },
+      { path: 'equipment', name: 'Equipment', component: () => import('../views/equipment/Index.vue'), meta: { title: '设备设施' } },
+      { path: 'users', name: 'Users', component: () => import('../views/system/User.vue'), meta: { title: '用户管理' } },
+      { path: 'security', name: 'Security', component: () => import('../views/security/Index.vue'), meta: { title: '安保管理' } },
+      { path: 'fire', name: 'Fire', component: () => import('../views/fire/Index.vue'), meta: { title: '消防管理' } },
+      { path: 'patrol', name: 'Patrol', component: () => import('../views/patrol/Index.vue'), meta: { title: '巡更管理' } },
+    ]
+  },
+]
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes,
+})
+
+router.beforeEach((to, from, next) => {
+  const userStore = useUserStore()
+  if (to.path !== '/login' && !userStore.token) {
+    next('/login')
+  } else {
+    next()
+  }
+})
+
+export default router
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/stores/user.js
+# 功能说明: Pinia用户状态：Token持久化、用户信息存储、登出清理
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+import { defineStore } from 'pinia'
+import { ref } from 'vue'
+
+export const useUserStore = defineStore('user', () => {
+  const token = ref(localStorage.getItem('token') || '')
+  const userInfo = ref(JSON.parse(localStorage.getItem('userInfo') || '{}'))
+
+  const setToken = (t) => {
+--- Page 63 ---
+公建物业多项目管理应用系统 V1.0
+    token.value = t
+    localStorage.setItem('token', t)
+  }
+
+  const setUserInfo = (info) => {
+    userInfo.value = info
+    localStorage.setItem('userInfo', JSON.stringify(info))
+  }
+
+  const logout = () => {
+    token.value = ''
+    userInfo.value = {}
+    localStorage.removeItem('token')
+    localStorage.removeItem('userInfo')
+  }
+
+  return { token, userInfo, setToken, setUserInfo, logout }
+})
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/api/request.js
+# 功能说明: Axios请求封装：BaseURL、请求头Token注入、401拦截跳转
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+import axios from 'axios'
+import { ElMessage } from 'element-plus'
+import { useUserStore } from '../stores/user'
+
+const request = axios.create({
+  baseURL: '/api/v1',
+  timeout: 15000,
+})
+
+request.interceptors.request.use((config) => {
+  const userStore = useUserStore()
+  if (userStore.token) {
+    config.headers.Authorization = `Bearer ${userStore.token}`
+  }
+  return config
+})
+
+request.interceptors.response.use(
+  (res) => res.data,
+  (err) => {
+    const msg = err.response?.data?.detail || '请求失败'
+    ElMessage.error(msg)
+    if (err.response?.status === 401) {
+      const userStore = useUserStore()
+      userStore.logout()
+      window.location.href = '/login'
+--- Page 64 ---
+公建物业多项目管理应用系统 V1.0
+    }
+    return Promise.reject(err)
+  }
+)
+
+export default request
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/api/auth.js
+# 功能说明: 认证API：登录、获取个人信息、修改密码
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+import request from './request'
+
+export const login = (data) => request.post('/auth/login', data)
+export const getMe = () => request.get('/auth/me')
+export const changePassword = (data) => request.post('/auth/change-password', data)
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/api/project.js
+# 功能说明: 项目API：列表、详情、创建、更新、删除、成员
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+import request from './request'
+
+export const getProjects = (params) => request.get('/projects', { params })
+export const getProject = (id) => request.get(`/projects/${id}`)
+export const createProject = (data) => request.post('/projects', data)
+export const updateProject = (id, data) => request.put(`/projects/${id}`, data)
+export const deleteProject = (id) => request.delete(`/projects/${id}`)
+export const getProjectMembers = (id) => request.get(`/projects/${id}/members`)
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/api/workorder.js
+# 功能说明: 工单API：列表、详情、创建、更新、删除
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+import request from './request'
+
+export const getWorkOrders = (params) => request.get('/work-orders', { params })
+export const getWorkOrder = (id) => request.get(`/work-orders/${id}`)
+export const createWorkOrder = (data) => request.post('/work-orders', data)
+export const updateWorkOrder = (id, data) => request.put(`/work-orders/${id}`, data)
+export const deleteWorkOrder = (id) => request.delete(`/work-orders/${id}`)
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/api/equipment.py
+# 功能说明: 设备API：列表、详情、创建、更新、删除
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+--- Page 65 ---
+公建物业多项目管理应用系统 V1.0
+import request from './request'
+
+export const getEquipment = (params) => request.get('/equipment', { params })
+export const getEquipmentDetail = (id) => request.get(`/equipment/${id}`)
+export const createEquipment = (data) => request.post('/equipment', data)
+export const updateEquipment = (id, data) => request.put(`/equipment/${id}`, data)
+export const deleteEquipment = (id) => request.delete(`/equipment/${id}`)
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/api/user.js
+# 功能说明: 用户API：列表、创建、更新、删除、角色
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+import request from './request'
+
+export const getUsers = (params) => request.get('/users', { params })
+export const createUser = (data) => request.post('/users', data)
+export const updateUser = (id, data) => request.put(`/users/${id}`, data)
+export const deleteUser = (id) => request.delete(`/users/${id}`)
+export const getRoles = () => request.get('/users/roles/list')
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/src/api/dashboard.js
+# 功能说明: 驾驶舱API：总览数据、项目级看板
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+import request from './request'
+
+export const getOverview = (params) => request.get('/dashboard/overview', { params })
+export const getProjectDashboard = (id) => request.get(`/dashboard/project/${id}`)
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/vite.config.js
+# 功能说明: Vite构建配置：Vue插件、开发代理、构建输出目录
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+import { defineConfig } from 'vite'
+import vue from '@vitejs/plugin-vue'
+
+export default defineConfig({
+  plugins: [vue()],
+  server: {
+    port: 5173,
+    proxy: {
+      '/api': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      }
+    }
+  },
+--- Page 66 ---
+公建物业多项目管理应用系统 V1.0
+  build: {
+    outDir: 'dist',
+  }
+})
+
+# --------------------------------------------------------------------
+# 文件路径: frontend/package.json
+# 功能说明: 前端工程配置：依赖清单、脚本命令
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+{
+  "name": "property-mgmt-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "vue": "^3.4.21",
+    "vue-router": "^4.3.0",
+    "pinia": "^2.1.7",
+    "axios": "^1.6.8",
+    "element-plus": "^2.6.1",
+    "@element-plus/icons-vue": "^2.3.1",
+    "echarts": "^5.5.0",
+    "vue-echarts": "^6.6.9"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.0.4",
+    "vite": "^5.2.0"
+  }
+}
+
+
+#======================================================================
+# 【第五部分：微信小程序端 (WeChat Mini Program) — WXML + WXSS + JS 移动端实现】
+#======================================================================
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/app.js
+# 功能说明: 小程序入口App：全局数据、API基地址、本地缓存Token读取
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+App({
+  globalData: {
+    apiBase: 'http://127.0.0.1:8000/api/v1',
+    token: ''
+--- Page 67 ---
+公建物业多项目管理应用系统 V1.0
+  },
+  onLaunch() {
+    const token = wx.getStorageSync('token')
+    if (token) this.globalData.token = token
+  }
+})
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/app.json
+# 功能说明: 小程序全局配置：页面列表、导航栏、TabBar
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+{
+  "pages": [
+    "pages/index/index",
+    "pages/workorder/workorder",
+    "pages/scan/scan",
+    "pages/profile/profile"
+  ],
+  "window": {
+    "backgroundTextStyle": "light",
+    "navigationBarBackgroundColor": "#001529",
+    "navigationBarTitleText": "物业作业端",
+    "navigationBarTextStyle": "white"
+  },
+  "tabBar": {
+    "color": "#999",
+    "selectedColor":="#409EFF",
+    "backgroundColor":"#fff",
+    "list": [
+      { "pagePath": "pages/index/index", "text": "首页", "iconPath": "assets/home.png", "selectedIconPath": "assets/home-active.png" },
+      { "pagePath": "pages/workorder/workorder", "text": "工单", "iconPath": "assets/order.png", "selectedIconPath": "assets/order-active.png" },
+      { "pagePath": "pages/scan/scan", "text": "扫码", "iconPath": "assets/scan.png", "selectedIconPath": "assets/scan-active.png" },
+      { "pagePath": "pages/profile/profile", "text": "我的", "iconPath": "assets/user.png", "selectedIconPath": "assets/user-active.png" }
+    ]
+  },
+  "style": "v2",
+  "sitemapLocation": "sitemap.json"
+}
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/app.wxss
+# 功能说明: 小程序全局样式：页面背景、卡片、按钮主色
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+page {
+  background-color: #f5f5f5;
+  font-size: 28rpx;
+  color: #333;
+}
+--- Page 68 ---
+公建物业多项目管理应用系统 V1.0
+.card {
+  background: #fff;
+  border-radius: 12rpx;
+  margin: 20rpx;
+  padding: 24rpx;
+  box-shadow: 0 2rpx 12rpx rgba(0,0,0,0.04);
+}
+.btn-primary {
+  background: #409EFF;
+  color: #fff;
+  border-radius: 8rpx;
+}
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/index/index.js
+# 功能说明: 小程序首页：用户信息展示、待处理工单加载、功能导航
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+const app = getApp()
+
+Page({
+  data: {
+    userInfo: {},
+    pendingList: []
+  },
+  onLoad() {
+    this.setData({ userInfo: wx.getStorageSync('userInfo') || {} })
+    this.loadPending()
+  },
+  onShow() { this.loadPending() },
+  loadPending() {
+    // 实际应调用接口: wx.request({ url: app.globalData.apiBase + '/work-orders?status=待分配,进行中' })
+    this.setData({
+      pendingList: [
+        { id: 1, order_no: 'WO20260101001', wo_type: '维修', title: '3楼走廊照明故障', location: '主楼3层', priority: '中' },
+        { id: 2, order_no: 'WO20260101004', wo_type: '消防', title: '灭火器月度检查', location: '负一层车库', priority: '中' }
+      ]
+    })
+  },
+  goTo(e) {
+    wx.navigateTo({ url: e.currentTarget.dataset.url })
+  }
+})
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/index/index.wxml
+# 功能说明: 小程序首页视图：头部、宫格菜单、待处理工单卡片列表
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<view class="container">
+--- Page 69 ---
+公建物业多项目管理应用系统 V1.0
+  <view class="header">
+    <text class="title">物业作业端</text>
+    <text class="sub">{{userInfo.real_name || '未登录'}}</text>
+  </view>
+  
+  <view class="grid">
+    <view class="grid-item" bindtap="goTo" data-url="/pages/workorder/workorder">
+      <text class="icon">📋</text>
+      <text>我的工单</text>
+    </view>
+    <view class="grid-item" bindtap="goTo" data-url="/pages/scan/scan">
+      <text class="icon">📷</text>
+      <text>扫码打卡</text>
+    </view>
+    <view class="grid-item">
+      <text class="icon">🔧</text>
+      <text>快速报修</text>
+    </view>
+    <view class="grid-item">
+      <text class="icon">📊</text>
+      <text>今日统计</text>
+    </view>
+  </view>
+
+  <view class="card">
+    <view class="card-title">待处理工单</view>
+    <view wx:for="{{pendingList}}" wx:key="id" class="wo-item">
+      <view class="wo-top">
+        <text class="wo-no">{{item.order_no}}</text>
+        <text class="wo-type">{{item.wo_type}}</text>
+      </view>
+      <view class="wo-title">{{item.title}}</view>
+      <view class="wo-meta">{{item.location}} | {{item.priority}}</view>
+    </view>
+    <view wx:if="{{pendingList.length===0}}" class="empty">暂无待处理工单</view>
+  </view>
+</view>
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/index/index.wxss
+# 功能说明: 小程序首页样式：渐变头部、宫格布局、工单项
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+.container { padding-bottom: 40rpx; }
+.header {
+  background: linear-gradient(135deg, #1e3c72, #2a5298);
+  color: #fff;
+  padding: 60rpx 40rpx;
+  border-radius: 0 0 24rpx 24rpx;
+}
+--- Page 70 ---
+公建物业多项目管理应用系统 V1.0
+.title { font-size: 40rpx; font-weight: bold; display: block; }
+.sub { font-size: 26rpx; opacity: 0.85; margin-top: 10rpx; display: block; }
+.grid {
+  display: flex; flex-wrap: wrap; margin: 20rpx;
+}
+.grid-item {
+  width: calc(50% - 20rpx); margin: 10rpx;
+  background: #fff; border-radius: 12rpx;
+  display: flex; flex-direction: column; align-items: center; padding: 40rpx 0;
+  box-shadow: 0 2rpx 12rpx rgba(0,0,0,0.04);
+}
+.icon { font-size: 48rpx; margin-bottom: 16rpx; }
+.card-title { font-weight: bold; font-size: 30rpx; margin-bottom: 20rpx; border-left: 6rpx solid #409EFF; padding-left: 16rpx; }
+.wo-item { border-bottom: 1rpx solid #eee; padding: 20rpx 0; }
+.wo-top { display: flex; justify-content: space-between; margin-bottom: 10rpx; }
+.wo-no { color: #999; font-size: 24rpx; }
+.wo-type { background: #ecf5ff; color: #409EFF; font-size: 22rpx; padding: 4rpx 12rpx; border-radius: 8rpx; }
+.wo-title { font-size: 28rpx; color: #333; }
+.wo-meta { font-size: 24rpx; color: #999; margin-top: 8rpx; }
+.empty { text-align: center; color: #999; padding: 40rpx; }
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/workorder/workorder.js
+# 功能说明: 小程序工单页：Tab切换、数据过滤、开始作业确认
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+Page({
+  data: { activeTab: 'pending', list: [] },
+  onLoad() { this.loadData() },
+  switchTab(e) {
+    this.setData({ activeTab: e.currentTarget.dataset.tab })
+    this.loadData()
+  },
+  loadData() {
+    // 实际应调接口
+    const all = [
+      { id: 1, order_no: 'WO20260101001', title: '3楼走廊照明故障', wo_type: '维修', status: '待分配', priority: '中', location: '主楼3层' },
+      { id: 2, order_no: 'WO20260101002', title: '大厅地面打蜡', wo_type: '保洁', status: '进行中', priority: '低', location: '一楼大厅' },
+      { id: 3, order_no: 'WO20260101003', title: '夜间巡逻异常', wo_type: '安保', status: '已完成', priority: '高', location: '外围围墙' },
+    ]
+    this.setData({
+      list: all.filter(i => this.data.activeTab === 'pending' ? i.status !== '已完成' : i.status === '已完成')
+    })
+  },
+  startWork(e) {
+    wx.showModal({
+      title: '确认开始',
+      content: '开始处理该工单？',
+      success: (res) => {
+        if (res.confirm) {
+--- Page 71 ---
+公建物业多项目管理应用系统 V1.0
+          wx.showToast({ title: '已接单', icon: 'success' })
+          this.loadData()
+        }
+      }
+    })
+  }
+})
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/workorder/workorder.wxml
+# 功能说明: 小程序工单视图：标签页、工单卡片、状态样式、操作按钮
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<view class="container">
+  <view class="tabs">
+    <view class="tab {{activeTab==='pending'?'active':''}}" bindtap="switchTab" data-tab="pending">待处理</view>
+    <view class="tab {{activeTab==='done'?'active':''}}" bindtap="switchTab" data-tab="done">已完成</view>
+  </view>
+  <view wx:for="{{list}}" wx:key="id" class="card wo-card">
+    <view class="wo-header">
+      <text class="wo-no">{{item.order_no}}</text>
+      <text class="wo-status status-{{item.status}}">{{item.status}}</text>
+    </view>
+    <view class="wo-title">{{item.title}}</view>
+    <view class="wo-info">类型: {{item.wo_type}} | 优先级: {{item.priority}}</view>
+    <view class="wo-info">位置: {{item.location || '-'}}</view>
+    <view class="wo-actions" wx:if="{{activeTab==='pending'}}">
+      <button class="btn-primary" size="mini" bindtap="startWork" data-id="{{item.id}}">开始作业</button>
+    </view>
+  </view>
+  <view wx:if="{{list.length===0}}" class="empty">暂无数据</view>
+</view>
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/workorder/workorder.wxss
+# 功能说明: 小程序工单样式：Tab栏、状态标签、空状态
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+.tabs { display: flex; background: #fff; margin-bottom: 20rpx; }
+.tab { flex: 1; text-align: center; padding: 24rpx 0; border-bottom: 4rpx solid transparent; }
+.tab.active { color: #409EFF; border-color: #409EFF; font-weight: bold; }
+.wo-card { margin: 20rpx; }
+.wo-header { display: flex; justify-content: space-between; margin-bottom: 12rpx; }
+.wo-no { color: #999; font-size: 24rpx; }
+.wo-status { font-size: 22rpx; padding: 4rpx 12rpx; border-radius: 8rpx; }
+.status-待分配 { background: #f4f4f5; color: #909399; }
+.status-进行中 { background: #ecf5ff; color: #409EFF; }
+.status-已完成 { background: #f0f9eb; color: #67c23a; }
+.wo-title { font-size: 30rpx; font-weight: bold; margin-bottom: 10rpx; }
+.wo-info { font-size: 26rpx; color: #666; margin-bottom: 6rpx; }
+--- Page 72 ---
+公建物业多项目管理应用系统 V1.0
+.wo-actions { margin-top: 16rpx; display: flex; justify-content: flex-end; }
+.empty { text-align: center; color: #999; padding: 60rpx; }
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/scan/scan.js
+# 功能说明: 小程序扫码页：调用扫码API、结果展示、设备点位识别
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+Page({
+  data: { result: '' },
+  scanCode() {
+    wx.scanCode({
+      success: (res) => {
+        this.setData({ result: res.result })
+        wx.showModal({ title: '识别成功', content: res.result, showCancel: false })
+      },
+      fail: () => {
+        wx.showToast({ title: '扫码失败', icon: 'none' })
+      }
+    })
+  }
+})
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/scan/scan.wxml
+# 功能说明: 小程序扫码视图：扫码按钮、结果卡片
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<view class="container">
+  <view class="scan-box">
+    <view class="icon">📷</view>
+    <view class="tip">点击扫码识别设备/点位</view>
+    <button class="btn-primary" bindtap="scanCode">立即扫码</button>
+  </view>
+  <view wx:if="{{result}}" class="card">
+    <view class="card-title">扫码结果</view>
+    <view>内容: {{result}}</view>
+  </view>
+</view>
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/scan/scan.wxss
+# 功能说明: 小程序扫码样式：居中布局、大图标
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+.scan-box { background: #fff; margin: 40rpx; padding: 80rpx 40rpx; border-radius: 16rpx; text-align: center; }
+.icon { font-size: 80rpx; margin-bottom: 20rpx; }
+.tip { color: #666; margin-bottom: 40rpx; }
+.btn-primary { width: 60%; }
+
+--- Page 73 ---
+公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/profile/profile.js
+# 功能说明: 小程序个人中心：用户信息、退出登录确认
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+Page({
+  data: { userInfo: {} },
+  onLoad() {
+    this.setData({ userInfo: wx.getStorageSync('userInfo') || {} })
+  },
+  logout() {
+    wx.showModal({
+      title: '提示',
+      content: '确认退出登录？',
+      success: (res) => {
+        if (res.confirm) {
+          wx.clearStorageSync()
+          wx.showToast({ title: '已退出', icon: 'success' })
+        }
+      }
+    })
+  }
+})
+
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/profile/profile.wxml
+# 功能说明: 小程序个人中心视图：头像、菜单列表
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+<view class="container">
+  <view class="header">
+    <view class="avatar">👷</view>
+    <view class="name">{{userInfo.real_name || '作业人员'}}</view>
+    <view class="phone">{{userInfo.phone || '138****0000'}}</view>
+  </view>
+  <view class="menu-list">
+    <view class="menu-item">
+      <text>我的工单统计</text>
+      <text class="arrow">></text>
+    </view>
+    <view class="menu-item">
+      <text>操作手册</text>
+      <text class="arrow">></text>
+    </view>
+    <view class="menu-item" bindtap="logout">
+      <text style="color:#f56c6c">退出登录</text>
+    </view>
+  </view>
+</view>
+
+--- Page 74 ---
+公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+# 文件路径: weapp/pages/profile/profile.wxss
+# 功能说明: 小程序个人中心样式：渐变头部、菜单项
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+.header { background: linear-gradient(135deg, #1e3c72, #2a5298); color: #fff; text-align: center; padding: 60rpx 0; border-radius: 0 0 24rpx 24rpx; }
+.avatar { font-size: 80rpx; margin-bottom: 16rpx; }
+.name { font-size: 36rpx; font-weight: bold; }
+.phone { font-size: 26rpx; opacity: 0.85; margin-top: 10rpx; }
+.menu-list { margin-top: 20rpx; }
+.menu-item { background: #fff; padding: 30rpx 40rpx; display: flex; justify-content: space-between; align-items: center; border-bottom: 1rpx solid #f0f0f0; }
+.arrow { color: #999; }
+
+
+#======================================================================
+# 【第六部分：后端核心支撑层 (Core Support) — 应用启动、数据库、配置、安全工具】
+#======================================================================
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/main.py
+# 功能说明: FastAPI主应用：CORS中间件、静态文件、路由注册、根路径
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from app.routers import auth, users, projects, work_orders, equipment, dashboard, visitors, fire
+from app.database import engine, Base
+from app.config import get_settings
+
+settings = get_settings()
+
+# 创建表（开发环境方便，生产建议用Alembic）
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title=settings.APP_NAME,
+    description="公建物业多项目管理应用系统API",
+    version="1.0.0",
+)
+
+# CORS: 允许前端开发服务器访问
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # 生产环境应指定域名
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+--- Page 75 ---
+公建物业多项目管理应用系统 V1.0
+# 注册路由
+app.include_router(auth.router)
+app.include_router(users.router)
+app.include_router(projects.router)
+app.include_router(work_orders.router)
+app.include_router(equipment.router)
+app.include_router(dashboard.router)
+app.include_router(visitors.router)
+app.include_router(fire.router)
+
+@app.get("/")
+def root():
+    return {"message": f"{settings.APP_NAME} API 运行中", "docs": "/docs"}
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/database.py
+# 功能说明: 数据库引擎：SQLite外键约束、连接池、会话管理
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from sqlalchemy import create_engine, event
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker, Session
+from app.config import get_settings
+
+settings = get_settings()
+
+# SQLite适配：启用外键约束
+engine = create_engine(
+    settings.DATABASE_URL,
+    connect_args={"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {},
+    pool_pre_ping=True,
+    echo=settings.DEBUG,
+)
+
+if settings.DATABASE_URL.startswith("sqlite"):
+    @event.listens_for(engine, "connect")
+    def set_sqlite_pragma(dbapi_conn, connection_record):
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+def get_db() -> Session:
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+--- Page 76 ---
+公建物业多项目管理应用系统 V1.0
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/config.py
+# 功能说明: 应用配置：Pydantic Settings、环境变量、数据库URL、JWT参数
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from pydantic_settings import BaseSettings
+from functools import lru_cache
+
+class Settings(BaseSettings):
+    APP_NAME: str = "公建物业多项目管理系统"
+    DEBUG: bool = True
+    
+    # 数据库: SQLite单机版，切换PostgreSQL只需改此URL
+    DATABASE_URL: str = "sqlite:///./property_mgmt.db"
+    # 日后扩展服务器用: postgresql://user:password@localhost/dbname
+    
+    SECRET_KEY: str = "your-secret-key-change-in-production-32chars"
+    ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 1天
+    
+    # 文件上传
+    UPLOAD_DIR: str = "./uploads"
+    MAX_FILE_SIZE: int = 10 * 1024 * 1024  # 10MB
+    
+    class Config:
+        env_file = ".env"
+
+@lru_cache()
+def get_settings() -> Settings:
+    return Settings()
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/utils/auth.py
+# 功能说明: 认证工具：Bcrypt密码哈希、JWT编码解码、Token过期控制
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from datetime import datetime, timedelta
+from typing import Optional, Union
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from app.config import get_settings
+
+settings = get_settings()
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+def get_password_hash(password: str) -> str:
+--- Page 77 ---
+公建物业多项目管理应用系统 V1.0
+    return pwd_context.hash(password)
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    to_encode = data.copy()
+    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+
+def decode_token(token: str) -> Union[dict, None]:
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        return payload
+    except JWTError:
+        return None
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/utils/dependencies.py
+# 功能说明: 依赖注入：OAuth2PasswordBearer、当前用户解析、管理员校验、项目权限隔离
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.orm import Session
+from app.database import get_db
+from app.utils.auth import decode_token
+from app.models.user import User
+from app.models.project import UserProject
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> User:
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="无效的认证凭据",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    payload = decode_token(token)
+    if payload is None:
+        raise credentials_exception
+    user_id: int = payload.get("sub")
+    if user_id is None:
+        raise credentials_exception
+    user = db.query(User).filter(User.id == user_id, User.is_deleted == 0).first()
+    if user is None:
+        raise credentials_exception
+    return user
+
+def get_current_active_user(current_user: User = Depends(get_current_user)) -> User:
+    if not current_user.is_active:
+        raise HTTPException(status_code=400, detail="用户已被禁用")
+--- Page 78 ---
+公建物业多项目管理应用系统 V1.0
+    return current_user
+
+def require_admin(current_user: User = Depends(get_current_active_user)) -> User:
+    if current_user.role_id != 1:  # 1=超级管理员
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    return current_user
+
+def get_user_project_ids(user: User, db: Session) -> list[int]:
+    """获取用户有权限访问的项目ID列表"""
+    if user.role_id == 1:  # 超级管理员可看全部
+        from app.models.project import Project
+        return [p.id for p in db.query(Project).filter(Project.is_deleted == 0).all()]
+    return [up.project_id for up in db.query(UserProject).filter(UserProject.user_id == user.id).all()]
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/schemas/__init__.py
+# 功能说明: Schema聚合导出：统一暴露所有Pydantic模型
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from app.schemas.auth import *
+from app.schemas.user import *
+from app.schemas.project import *
+from app.schemas.work_order import *
+from app.schemas.equipment import *
+from app.schemas.dashboard import *
+from app.schemas.visitor import *
+from app.schemas.fire import *
+from app.schemas.patrol import *
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/schemas/auth.py
+# 功能说明: 认证Schema：登录请求、登录响应、密码修改
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from pydantic import BaseModel
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: dict
+
+class PasswordChange(BaseModel):
+    old_password: str
+    new_password: str
+
+# --------------------------------------------------------------------
+--- Page 79 ---
+公建物业多项目管理应用系统 V1.0
+# 文件路径: backend/app/schemas/user.py
+# 功能说明: 用户Schema：用户基础、创建、更新、输出、角色、权限、操作日志
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from pydantic import BaseModel, ConfigDict
+from typing import Optional, List
+from datetime import datetime
+
+class PermissionOut(BaseModel):
+    id: int
+    name: str
+    code: str
+    module: str
+    model_config = ConfigDict(from_attributes=True)
+
+class RoleOut(BaseModel):
+    id: int
+    name: str
+    code: str
+    description: Optional[str] = None
+    permissions: List[PermissionOut] = []
+    model_config = ConfigDict(from_attributes=True)
+
+class UserBase(BaseModel):
+    username: str
+    real_name: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    role_id: int = 2
+    is_active: bool = True
+
+class UserCreate(UserBase):
+    password: str
+
+class UserUpdate(BaseModel):
+    real_name: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    role_id: Optional[int] = None
+    is_active: Optional[bool] = None
+
+class UserOut(UserBase):
+    id: int
+    avatar: Optional[str] = None
+    last_login: Optional[datetime] = None
+    created_at: datetime
+    role: Optional[RoleOut] = None
+    model_config = ConfigDict(from_attributes=True)
+
+class OperationLogOut(BaseModel):
+--- Page 80 ---
+公建物业多项目管理应用系统 V1.0
+    id: int
+    user_id: Optional[int]
+    action: str
+    module: str
+    detail: Optional[str]
+    ip_address: Optional[str]
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/schemas/project.py
+# 功能说明: 项目Schema：公司、项目基础、创建、更新、输出、人员分配
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from pydantic import BaseModel, ConfigDict
+from typing import Optional, List, Any
+from datetime import date, datetime
+
+class CompanyOut(BaseModel):
+    id: int
+    name: str
+    address: Optional[str] = None
+    contact_phone: Optional[str] = None
+    model_config = ConfigDict(from_attributes=True)
+
+class ProjectBase(BaseModel):
+    name: str
+    address: Optional[str] = None
+    project_type: Optional[str] = "行政中心"
+    contract_start: Optional[date] = None
+    contract_end: Optional[date] = None
+    status: Optional[str] = "运营中"
+    manager_id: Optional[int] = None
+    func_modules: Optional[List[str]] = []
+    area_size: Optional[int] = None
+    description: Optional[str] = None
+
+class ProjectCreate(ProjectBase):
+    pass
+
+class ProjectUpdate(BaseModel):
+    name: Optional[str] = None
+    address: Optional[str] = None
+    project_type: Optional[str] = None
+    contract_start: Optional[date] = None
+    contract_end: Optional[date] = None
+    status: Optional[str] = None
+    manager_id: Optional[int] = None
+    func_modules: Optional[List[str]] = None
+    area_size: Optional[int] = None
+--- Page 81 ---
+公建物业多项目管理应用系统 V1.0
+    description: Optional[str] = None
+
+class ProjectOut(ProjectBase):
+    id: int
+    company_id: int
+    created_at: datetime
+    updated_at: datetime
+    manager: Optional[dict] = None
+    model_config = ConfigDict(from_attributes=True)
+
+class UserProjectAssign(BaseModel):
+    user_id: int
+    project_id: int
+    role_in_project: str = "成员"
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/schemas/equipment.py
+# 功能说明: 设备Schema：设备基础、创建、更新、输出、维保计划、维保记录
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from pydantic import BaseModel, ConfigDict
+from typing import Optional, List, Dict, Any
+from datetime import date, datetime
+
+class EquipmentBase(BaseModel):
+    project_id: int
+    name: str
+    code: str
+    category: str
+    brand: Optional[str] = None
+    model: Optional[str] = None
+    location: Optional[str] = None
+    status: Optional[str] = "正常"
+    purchase_date: Optional[date] = None
+    warranty_end: Optional[date] = None
+    supplier: Optional[str] = None
+    qr_code: Optional[str] = None
+    params: Optional[Dict[str, Any]] = {}
+    install_date: Optional[date] = None
+
+class EquipmentCreate(EquipmentBase):
+    pass
+
+class EquipmentUpdate(BaseModel):
+    name: Optional[str] = None
+    code: Optional[str] = None
+    category: Optional[str] = None
+    brand: Optional[str] = None
+    model: Optional[str] = None
+    location: Optional[str] = None
+--- Page 82 ---
+公建物业多项目管理应用系统 V1.0
+    status: Optional[str] = None
+    purchase_date: Optional[date] = None
+    warranty_end: Optional[date] = None
+    supplier: Optional[str] = None
+    params: Optional[Dict[str, Any]] = None
+    install_date: Optional[date] = None
+
+class EquipmentOut(EquipmentBase):
+    id: int
+    created_at: datetime
+    updated_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+class MaintenancePlanOut(BaseModel):
+    id: int
+    equipment_id: int
+    plan_type: str
+    frequency: str
+    next_date: date
+    last_date: Optional[date]
+    standard_sop: Optional[str]
+    status: str
+    model_config = ConfigDict(from_attributes=True)
+
+class MaintenanceRecordOut(BaseModel):
+    id: int
+    equipment_id: int
+    operator_id: Optional[int]
+    result: Optional[str]
+    cost: Optional[int]
+    content: Optional[str]
+    images: Optional[List[str]] = []
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/schemas/work_order.py
+# 功能说明: 工单Schema：工单基础、创建、更新、输出、工单记录
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from pydantic import BaseModel, ConfigDict
+from typing import Optional, List
+from datetime import datetime
+
+class WorkOrderRecordOut(BaseModel):
+    id: int
+    operator_id: Optional[int]
+    action: str
+    content: Optional[str]
+    images: Optional[List[str]] = []
+--- Page 83 ---
+公建物业多项目管理应用系统 V1.0
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+class WorkOrderBase(BaseModel):
+    project_id: int
+    wo_type: str
+    category: Optional[str] = None
+    title: str
+    description: Optional[str] = None
+    priority: Optional[str] = "中"
+    source: Optional[str] = "网页"
+    location: Optional[str] = None
+    images: Optional[List[str]] = []
+    deadline: Optional[datetime] = None
+
+class WorkOrderCreate(WorkOrderBase):
+    pass
+
+class WorkOrderUpdate(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[str] = None
+    priority: Optional[str] = None
+    assignee_id: Optional[int] = None
+    location: Optional[str] = None
+    images: Optional[List[str]] = None
+    deadline: Optional[datetime] = None
+    rating: Optional[int] = None
+    rating_comment: Optional[str] = None
+
+class WorkOrderOut(WorkOrderBase):
+    id: int
+    order_no: str
+    status: str
+    creator_id: Optional[int]
+    assignee_id: Optional[int]
+    completed_at: Optional[datetime]
+    rating: Optional[int]
+    rating_comment: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+    records: List[WorkOrderRecordOut] = []
+    creator: Optional[dict] = None
+    assignee: Optional[dict] = None
+    model_config = ConfigDict(from_attributes=True)
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/schemas/dashboard.py
+# 功能说明: 驾驶舱Schema：KPI卡片、图表序列、总览数据
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+--- Page 84 ---
+公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from pydantic import BaseModel
+from typing import List, Optional, Union
+
+class KPICard(BaseModel):
+    title: str
+    value: Union[int, float, str]
+    unit: Optional[str] = None
+    trend: Optional[float] = None  # 环比变化率
+
+class ChartSeries(BaseModel):
+    name: str
+    data: List[Union[int, float]]
+
+class DashboardOverview(BaseModel):
+    kpi_cards: List[KPICard]
+    work_order_trend: ChartSeries  # 近7天/30天工单趋势
+    work_order_by_type: List[dict]  # 工单类型分布
+    equipment_status: List[dict]  # 设备状态分布
+    project_health: List[dict]  # 项目健康度
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/schemas/visitor.py
+# 功能说明: 访客Schema：访客基础、创建、更新、输出
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from pydantic import BaseModel, ConfigDict
+from typing import Optional
+from datetime import datetime
+
+class VisitorBase(BaseModel):
+    name: str
+    phone: Optional[str] = None
+    id_card: Optional[str] = None
+    visit_reason: Optional[str] = None
+    visit_time: Optional[datetime] = None
+    leave_time: Optional[datetime] = None
+    status: Optional[str] = "在访"
+    host_user_id: Optional[int] = None
+    qr_code: Optional[str] = None
+
+class VisitorCreate(VisitorBase):
+    project_id: int
+
+class VisitorUpdate(BaseModel):
+    name: Optional[str] = None
+    phone: Optional[str] = None
+    id_card: Optional[str] = None
+    visit_reason: Optional[str] = None
+    visit_time: Optional[datetime] = None
+--- Page 85 ---
+公建物业多项目管理应用系统 V1.0
+    leave_time: Optional[datetime] = None
+    status: Optional[str] = None
+    host_user_id: Optional[int] = None
+    qr_code: Optional[str] = None
+
+class VisitorOut(VisitorBase):
+    id: int
+    project_id: int
+    created_at: datetime
+    updated_at: datetime
+    host: Optional[dict] = None
+    model_config = ConfigDict(from_attributes=True)
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/schemas/fire.py
+# 功能说明: 消防Schema：消防设施、消防演练的基础、创建、更新、输出
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from pydantic import BaseModel, ConfigDict
+from typing import Optional, List
+from datetime import date, datetime
+
+class FireFacilityBase(BaseModel):
+    name: str
+    facility_type: str
+    location: Optional[str] = None
+    install_date: Optional[date] = None
+    last_check: Optional[date] = None
+    next_check: Optional[date] = None
+    status: Optional[str] = "正常"
+    quantity: Optional[int] = 1
+
+class FireFacilityCreate(FireFacilityBase):
+    project_id: int
+
+class FireFacilityUpdate(BaseModel):
+    name: Optional[str] = None
+    facility_type: Optional[str] = None
+    location: Optional[str] = None
+    install_date: Optional[date] = None
+    last_check: Optional[date] = None
+    next_check: Optional[date] = None
+    status: Optional[str] = None
+    quantity: Optional[int] = None
+
+class FireFacilityOut(FireFacilityBase):
+    id: int
+    project_id: int
+    created_at: datetime
+    updated_at: datetime
+--- Page 86 ---
+公建物业多项目管理应用系统 V1.0
+    model_config = ConfigDict(from_attributes=True)
+
+class FireDrillBase(BaseModel):
+    title: str
+    drill_date: date
+    participants: Optional[int] = 0
+    content: Optional[str] = None
+    images: Optional[List[str]] = []
+    summary: Optional[str] = None
+
+class FireDrillCreate(FireDrillBase):
+    project_id: int
+
+class FireDrillUpdate(BaseModel):
+    title: Optional[str] = None
+    drill_date: Optional[date] = None
+    participants: Optional[int] = None
+    content: Optional[str] = None
+    images: Optional[List[str]] = None
+    summary: Optional[str] = None
+
+class FireDrillOut(FireDrillBase):
+    id: int
+    project_id: int
+    created_at: datetime
+    updated_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+# --------------------------------------------------------------------
+# 文件路径: backend/app/schemas/patrol.py
+# 功能说明: 巡更Schema：路线、点位、记录的基础、创建、更新、输出
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+from pydantic import BaseModel, ConfigDict
+from typing import Optional, List
+from datetime import datetime
+
+class PatrolPointBase(BaseModel):
+    name: str
+    nfc_tag: Optional[str] = None
+    location: Optional[str] = None
+    sort_order: Optional[int] = 0
+
+class PatrolPointCreate(PatrolPointBase):
+    route_id: int
+
+class PatrolPointUpdate(BaseModel):
+    name: Optional[str] = None
+    nfc_tag: Optional[str] = None
+    location: Optional[str] = None
+--- Page 87 ---
+公建物业多项目管理应用系统 V1.0
+    sort_order: Optional[int] = None
+
+class PatrolPointOut(PatrolPointBase):
+    id: int
+    route_id: int
+    created_at: datetime
+    updated_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+class PatrolRouteBase(BaseModel):
+    name: str
+    description: Optional[str] = None
+    status: Optional[str] = "启用"
+
+class PatrolRouteCreate(PatrolRouteBase):
+    project_id: int
+
+class PatrolRouteUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[str] = None
+
+class PatrolRouteOut(PatrolRouteBase):
+    id: int
+    project_id: int
+    created_at: datetime
+    updated_at: datetime
+    points: List[PatrolPointOut] = []
+    model_config = ConfigDict(from_attributes=True)
+
+class PatrolRecordBase(BaseModel):
+    route_id: int
+    point_id: int
+    check_time: datetime
+    status: Optional[str] = "正常"
+    abnormal_content: Optional[str] = None
+    images: Optional[List[str]] = []
+    remark: Optional[str] = None
+
+class PatrolRecordCreate(PatrolRecordBase):
+    pass
+
+class PatrolRecordUpdate(BaseModel):
+    check_time: Optional[datetime] = None
+    status: Optional[str] = None
+    abnormal_content: Optional[str] = None
+    images: Optional[List[str]] = None
+    remark: Optional[str] = None
+
+class PatrolRecordOut(PatrolRecordBase):
+--- Page 88 ---
+公建物业多项目管理应用系统 V1.0
+    id: int
+    user_id: int
+    created_at: datetime
+    route: Optional[dict] = None
+    point: Optional[dict] = None
+    user: Optional[dict] = None
+    model_config = ConfigDict(from_attributes=True)
+
+# --------------------------------------------------------------------
+# 文件路径: backend/init_db.py
+# 功能说明: 数据库初始化：默认权限、角色、管理员账号、示例项目/设备/工单数据
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+"""
+数据库初始化脚本：创建默认角色、管理员账号、示例项目数据
+运行: python init_db.py
+"""
+import sys
+sys.path.insert(0, ".")
+
+from app.database import SessionLocal, engine, Base
+from app.models import *
+from app.utils.auth import get_password_hash
+from datetime import datetime, date, timedelta
+
+def init():
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    
+    # 1. 创建权限
+    permissions = [
+        Permission(name="项目查看", code="project:view", module="project"),
+        Permission(name="项目管理", code="project:manage", module="project"),
+        Permission(name="工单查看", code="workorder:view", module="workorder"),
+        Permission(name="工单管理", code="workorder:manage", module="workorder"),
+        Permission(name="设备查看", code="equipment:view", module="equipment"),
+        Permission(name="设备管理", code="equipment:manage", module="equipment"),
+        Permission(name="用户管理", code="user:manage", module="system"),
+        Permission(name="系统配置", code="system:config", module="system"),
+    ]
+    for p in permissions:
+        if not db.query(Permission).filter_by(code=p.code).first():
+            db.add(p)
+    db.commit()
+    
+    # 2. 创建角色
+    admin_role = db.query(Role).filter_by(code="admin").first()
+    if not admin_role:
+        admin_role = Role(name="超级管理员", code="admin", description="全部权限")
+        db.add(admin_role)
+--- Page 89 ---
+公建物业多项目管理应用系统 V1.0
+        db.commit()
+        db.refresh(admin_role)
+        # 关联所有权限
+        for p in db.query(Permission).all():
+            admin_role.permissions.append(p)
+        db.commit()
+    
+    manager_role = db.query(Role).filter_by(code="project_manager").first()
+    if not manager_role:
+        manager_role = Role(name="项目经理", code="project_manager", description="项目级管理权限")
+        db.add(manager_role)
+        db.commit()
+        db.refresh(manager_role)
+        for p in db.query(Permission).filter(Permission.code.in_([
+            "project:view", "workorder:view", "workorder:manage", "equipment:view", "equipment:manage"
+        ])).all():
+            manager_role.permissions.append(p)
+        db.commit()
+    
+    staff_role = db.query(Role).filter_by(code="staff").first()
+    if not staff_role:
+        staff_role = Role(name="普通员工", code="staff", description="查看和执行权限")
+        db.add(staff_role)
+        db.commit()
+        db.refresh(staff_role)
+        for p in db.query(Permission).filter(Permission.code.in_([
+            "project:view", "workorder:view", "equipment:view"
+        ])).all():
+            staff_role.permissions.append(p)
+        db.commit()
+    
+    # 3. 创建管理员
+    if not db.query(User).filter_by(username="admin").first():
+        admin = User(
+            username="admin",
+            real_name="系统管理员",
+            phone="13800138000",
+            password_hash=get_password_hash("admin123"),
+            role_id=admin_role.id,
+            is_active=True,
+        )
+        db.add(admin)
+        db.commit()
+        db.refresh(admin)
+    
+    # 4. 创建示例公司+项目
+    if not db.query(Company).first():
+        company = Company(name="示例物业集团", address="北京市朝阳区", contact_phone="010-12345678")
+        db.add(company)
+        db.commit()
+--- Page 90 ---
+公建物业多项目管理应用系统 V1.0
+        db.refresh(company)
+        
+        projects_data = [
+            {"name": "市行政中心", "project_type": "行政中心", "address": "北京路1号", "status": "运营中", "area_size": 50000},
+            {"name": "市文化馆", "project_type": "文化场馆", "address": "文化路88号", "status": "运营中", "area_size": 32000},
+            {"name": "第一实验小学", "project_type": "学校", "address": "教育路66号", "status": "运营中", "area_size": 28000},
+        ]
+        for pd in projects_data:
+            p = Project(company_id=company.id, contract_start=date(2023,1,1), contract_end=date(2026,12,31), func_modules=["维修","保洁","安保","消防","设备"], **pd)
+            db.add(p)
+        db.commit()
+        print("[OK] 示例项目已创建")
+    
+    # 5. 创建示例设备
+    if not db.query(Equipment).first():
+        projects = db.query(Project).all()
+        eqs = [
+            {"project_id": projects[0].id, "name": "中央空调主机A", "code": "HVAC-001", "category": "暖通", "location": "地下室机房"},
+            {"project_id": projects[0].id, "name": "客梯1#", "code": "ELV-001", "category": "电梯", "location": "主楼东侧"},
+            {"project_id": projects[0].id, "name": "消防泵", "code": "FIRE-001", "category": "消防", "location": "消防泵房"},
+            {"project_id": projects[1].id, "name": "配电柜", "code": "PWR-001", "category": "配电", "location": "配电室"},
+        ]
+        for e in eqs:
+            db.add(Equipment(**e))
+        db.commit()
+        print("[OK] 示例设备已创建")
+    
+    # 6. 创建示例工单
+    if not db.query(WorkOrder).first():
+        projects = db.query(Project).all()
+        wos = [
+            {"project_id": projects[0].id, "wo_type": "维修", "category": "强电", "title": "3楼走廊照明故障", "status": "已完成", "priority": "中", "source": "巡检"},
+            {"project_id": projects[0].id, "wo_type": "保洁", "category": "日常保洁", "title": "大厅地面打蜡", "status": "进行中", "priority": "低", "source": "计划"},
+            {"project_id": projects[1].id, "wo_type": "安保", "category": "巡更", "title": "夜间巡逻异常上报", "status": "待分配", "priority": "高", "source": "扫码"},
+            {"project_id": projects[2].id, "wo_type": "消防", "category": "设施检测", "title": "灭火器月度检查", "status": "进行中", "priority": "中", "source": "计划"},
+        ]
+        for i, w in enumerate(wos):
+            wo = WorkOrder(order_no=f"WO202601010{i+1:03d}", creator_id=1, **w)
+            db.add(wo)
+        db.commit()
+        print("[OK] 示例工单已创建")
+    
+    db.close()
+    print("[OK] 数据库初始化完成")
+    print("   默认管理员: admin / admin123")
+
+if __name__ == "__main__":
+    init()
+
+# --------------------------------------------------------------------
+--- Page 91 ---
+公建物业多项目管理应用系统 V1.0
+# 文件路径: backend/run.py
+# 功能说明: 启动脚本：Uvicorn运行、参数解析、开发/生产模式切换
+# 所属系统: 公建物业多项目管理应用系统 V1.0
+# --------------------------------------------------------------------
+#!/usr/bin/env python3
+"""
+公建物业多项目管理系统 - 后端启动脚本
+用法:
+    python run.py              # 默认启动，开启热重载（开发模式）
+    python run.py --prod       # 生产模式启动，关闭热重载
+    python run.py --host 0.0.0.0 --port 8080
+"""
+import argparse
+import sys
+import uvicorn
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Property Management System Backend Server")
+    parser.add_argument("--host", default="0.0.0.0", help="监听主机 (默认: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8000, help="监听端口 (默认: 8000)")
+    parser.add_argument("--prod", action="store_true", help="生产模式（关闭热重载）")
+    args = parser.parse_args()
+
+    reload = not args.prod
+    log_level = "info" if reload else "warning"
+
+    print("[Start] 启动 %s 服务器..." % ("生产" if args.prod else "开发"))
+    print("   地址: http://%s:%s" % (args.host, args.port))
+    print("   文档: http://%s:%s/docs" % (args.host, args.port))
+    print("   热重载: %s" % ("开启" if reload else "关闭"))
+    print("-" * 40)
+
+    uvicorn.run(
+        "app.main:app",
+        host=args.host,
+        port=args.port,
+        reload=reload,
+        log_level=log_level,
+    )
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+--- Page 92 ---

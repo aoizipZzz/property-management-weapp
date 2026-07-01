@@ -1,0 +1,61 @@
+<view class="container">
+  <view class="scan-box">
+    <view class="icon">📷</view>
+    <view class="tip">点击扫码识别设备编码或工单号</view>
+    <button class="btn-primary" bindtap="scanCode">立即扫码</button>
+  </view>
+
+  <!-- 识别结果 -->
+  <view wx:if="{{result}}" class="card result-card">
+    <view class="card-title">扫码结果</view>
+    <view class="result-row">
+      <text class="label">内容：</text>
+      <text class="value">{{result}}</text>
+    </view>
+    <view class="result-row" wx:if="{{type === 'equipment'}}">
+      <text class="label">类型：</text>
+      <text class="value">设备编码</text>
+    </view>
+    <view class="result-row" wx:if="{{type === 'workorder'}}">
+      <text class="label">类型：</text>
+      <text class="value">工单号</text>
+    </view>
+  </view>
+
+  <!-- 设备详情 -->
+  <view wx:if="{{type === 'equipment' && info}}" class="card">
+    <view class="card-title">设备信息</view>
+    <view class="info-row">
+      <text class="label">设备名称：</text>
+      <text class="value">{{info.name || '-'}}</text>
+    </view>
+    <view class="info-row">
+      <text class="label">设备编码：</text>
+      <text class="value">{{info.code || '-'}}</text>
+    </view>
+    <view class="info-row">
+      <text class="label">位置：</text>
+      <text class="value">{{info.location || '-'}}</text>
+    </view>
+    <view class="info-row">
+      <text class="label">状态：</text>
+      <text class="value">{{info.status || '-'}}</text>
+    </view>
+  </view>
+
+  <!-- 拍照记录 -->
+  <view wx:if="{{result}}" class="card">
+    <view class="card-title">现场拍照记录</view>
+    <view class="image-list" wx:if="{{images.length}}">
+      <view class="image-item" wx:for="{{images}}" wx:key="*this">
+        <image src="{{item}}" mode="aspectFill" bindtap="previewImage" data-url="{{item}}"></image>
+      </view>
+    </view>
+    <view wx:if="{{!images.length}}" class="empty">暂无照片</view>
+    <button class="btn-secondary" size="mini" bindtap="takePhoto">拍照</button>
+    <button wx:if="{{images.length}}" class="btn-secondary" size="mini" bindtap="uploadPhotos">上传照片</button>
+  </view>
+
+  <!-- 离线提示 -->
+  <view wx:if="{{offline}}" class="offline-bar">离线模式，数据可能不是最新</view>
+</view>

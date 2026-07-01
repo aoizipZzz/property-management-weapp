@@ -1,0 +1,63 @@
+<view class="container">
+  <!-- 离线提示条 -->
+  <view wx:if="{{offline}}" class="offline-bar">
+    <text>离线模式，数据可能不是最新</text>
+    <text class="retry-text" bindtap="retry">点击重试</text>
+  </view>
+
+  <!-- 顶部用户信息 -->
+  <view class="header">
+    <text class="title">物业作业端</text>
+    <text class="sub">{{userInfo.real_name || '未登录'}}，欢迎回来</text>
+  </view>
+
+  <!-- 统计卡片 -->
+  <view class="stats-row">
+    <view class="stat-card">
+      <text class="stat-num">{{overview.total_orders || 0}}</text>
+      <text class="stat-label">工单总数</text>
+    </view>
+    <view class="stat-card">
+      <text class="stat-num">{{overview.pending_orders || 0}}</text>
+      <text class="stat-label">待处理</text>
+    </view>
+    <view class="stat-card">
+      <text class="stat-num">{{overview.equipment_health || '98%'}}</text>
+      <text class="stat-label">设备完好率</text>
+    </view>
+  </view>
+
+  <!-- 快捷入口 -->
+  <view class="grid">
+    <view class="grid-item" bindtap="goTo" data-url="/pages/workorder/workorder">
+      <text class="icon">📋</text>
+      <text>我的工单</text>
+    </view>
+    <view class="grid-item" bindtap="goTo" data-url="/pages/scan/scan">
+      <text class="icon">📷</text>
+      <text>扫码打卡</text>
+    </view>
+    <view class="grid-item" bindtap="goTo" data-url="/pages/scan/scan">
+      <text class="icon">🔧</text>
+      <text>快速报修</text>
+    </view>
+    <view class="grid-item" bindtap="showStats">
+      <text class="icon">📊</text>
+      <text>今日统计</text>
+    </view>
+  </view>
+
+  <!-- 待处理工单列表 -->
+  <view class="card">
+    <view class="card-title">待处理工单</view>
+    <view wx:for="{{pendingList}}" wx:key="id" class="wo-item" bindtap="goTo" data-url="/pages/workorder/detail/detail?id={{item.id}}">
+      <view class="wo-top">
+        <text class="wo-no">{{item.order_no}}</text>
+        <text class="wo-type">{{item.wo_type}}</text>
+      </view>
+      <view class="wo-title">{{item.title}}</view>
+      <view class="wo-meta">{{item.location}} | 优先级: {{item.priority}}</view>
+    </view>
+    <view wx:if="{{pendingList.length===0}}" class="empty">暂无待处理工单</view>
+  </view>
+</view>

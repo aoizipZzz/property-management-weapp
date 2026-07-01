@@ -1,0 +1,50 @@
+<!--
+  登录页面
+  公建物业多项目管理应用系统 - 微信小程序端核心框架
+  
+  功能说明：
+  1. 展示企业品牌标识与系统名称
+  2. 提供微信一键登录按钮
+  3. 登录成功后自动跳转至首页
+-->
+
+<view class="login-container">
+  <!-- 顶部品牌标识区 -->
+  <view class="login-header">
+    <view class="login-logo">
+      <text class="logo-icon">公建</text>
+    </view>
+    <text class="login-title">公建物业管理系统</text>
+    <text class="login-subtitle">智慧物业 · 高效管理 · 多端协同</text>
+  </view>
+
+  <!-- 登录操作区 -->
+  <view class="login-body">
+    <view class="login-tips">
+      <text>登录后即可查看工单、执行巡检、扫码报修</text>
+    </view>
+
+    <!-- 微信一键登录按钮 -->
+    <button
+      class="wechat-login-btn"
+      bindtap="onWechatLogin"
+      loading="{{loading}}"
+      disabled="{{loading}}"
+    >
+      {{loading ? '登录中...' : '微信一键登录'}}
+    </button>
+
+    <!-- 测试账号登录（开发调试用） -->
+    <button class="test-login-btn" bindtap="onTestLogin" loading="{{loading}}" disabled="{{loading}}">
+      {{loading ? '登录中...' : '测试账号登录（admin/admin123）'}}
+    </button>
+
+    <!-- 用户协议提示 -->
+    <text class="login-agreement">登录即代表您同意《用户服务协议》及《隐私政策》</text>
+  </view>
+
+  <!-- 底部版权信息 -->
+  <view class="login-footer">
+    <text>© 公建物业多项目管理应用系统</text>
+  </view>
+</view>

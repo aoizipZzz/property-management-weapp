@@ -1,0 +1,39 @@
+<view class="container">
+  <view class="card detail-card" wx:if="{{detail.id}}">
+    <view class="detail-header">
+      <text class="detail-no">{{detail.order_no}}</text>
+      <text wx:if="{{detail.status === '待分配'}}" class="detail-status status-pending">待分配</text>
+      <text wx:if="{{detail.status === '进行中'}}" class="detail-status status-progress">进行中</text>
+      <text wx:if="{{detail.status === '已完成'}}" class="detail-status status-done">已完成</text>
+    </view>
+    <view class="detail-title">{{detail.title}}</view>
+    <view class="detail-row"><text class="label">工单类型：</text><text class="value">{{detail.wo_type}}</text></view>
+    <view class="detail-row"><text class="label">优先级：</text><text class="value">{{detail.priority}}</text></view>
+    <view class="detail-row"><text class="label">位置：</text><text class="value">{{detail.location || '-'}}</text></view>
+    <view class="detail-row"><text class="label">创建时间：</text><text class="value">{{detail.created_at || '-'}}</text></view>
+    <view class="detail-row" wx:if="{{detail.description}}"><text class="label">问题描述：</text><text class="value">{{detail.description}}</text></view>
+  </view>
+
+  <view class="action-section" wx:if="{{detail.status === '待分配'}}">
+    <button class="btn-primary" bindtap="acceptOrder">接单并开始作业</button>
+  </view>
+
+  <view class="action-section" wx:if="{{detail.status === '进行中'}}">
+    <view class="section-title">作业反馈</view>
+    <textarea class="feedback-input" placeholder="请填写处理结果及备注..." bindinput="onFeedbackInput" value="{{feedback}}"></textarea>
+    <view class="section-title">现场照片（可选，最多3张）</view>
+    <view class="image-list">
+      <view class="image-item" wx:for="{{images}}" wx:key="*this">
+        <image src="{{item}}" mode="aspectFill"></image>
+        <view class="remove-btn" bindtap="removeImage" data-index="{{index}}">x</view>
+      </view>
+      <view class="image-item add-btn" bindtap="chooseImage" wx:if="{{images.length < 3}}"><text>+</text></view>
+    </view>
+    <button class="btn-primary" bindtap="completeOrder">提交并完成工单</button>
+  </view>
+
+  <view class="action-section readonly" wx:if="{{detail.status === '已完成'}}">
+    <view class="section-title">处理反馈</view>
+    <view class="feedback-text">{{detail.feedback || '无反馈内容'}}</view>
+  </view>
+</view>

@@ -1,0 +1,36 @@
+.header {
+  background: linear-gradient(135deg, #1e3c72, #2a5298);
+  color: #fff;
+  text-align: center;
+  padding: 60rpx 0;
+  border-radius: 0 0 24rpx 24rpx;
+}
+.avatar { font-size: 80rpx; margin-bottom: 16rpx; }
+.avatar-img {
+  width: 120rpx;
+  height: 120rpx;
+  border-radius: 50%;
+  margin-bottom: 16rpx;
+  border: 4rpx solid rgba(255,255,255,0.3);
+}
+.name { font-size: 36rpx; font-weight: bold; }
+.role { font-size: 26rpx; opacity: 0.9; margin-top: 6rpx; }
+.phone { font-size: 26rpx; opacity: 0.85; margin-top: 10rpx; }
+.menu-list { margin-top: 20rpx; }
+.menu-item {
+  background: #fff;
+  padding: 30rpx 40rpx;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1rpx solid #f0f0f0;
+}
+.arrow { color: #999; }
+.offline-bar {
+  background: #fdf6ec;
+  color: #e6a23c;
+  padding: 16rpx 30rpx;
+  font-size: 24rpx;
+  margin: 20rpx;
+  border-radius: 8rpx;
+}

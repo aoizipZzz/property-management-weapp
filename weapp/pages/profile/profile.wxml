@@ -1,0 +1,26 @@
+<view class="container">
+  <!-- 离线提示 -->
+  <view wx:if="{{offline}}" class="offline-bar">离线模式，数据可能不是最新</view>
+
+  <view class="header">
+    <image wx:if="{{userInfo.avatar}}" class="avatar-img" src="{{userInfo.avatar}}" mode="aspectFill"></image>
+    <view wx:else class="avatar">👷</view>
+    <view class="name">{{userInfo.real_name || '作业人员'}}</view>
+    <view class="role">{{userInfo.role || '普通员工'}}</view>
+    <view class="phone">{{userInfo.phone || '-'}}</view>
+  </view>
+
+  <view class="menu-list">
+    <view class="menu-item" bindtap="goMyOrders">
+      <text>我的工单</text>
+      <text class="arrow">></text>
+    </view>
+    <view class="menu-item">
+      <text>操作手册</text>
+      <text class="arrow">></text>
+    </view>
+    <view class="menu-item" bindtap="logout">
+      <text style="color:#f56c6c">退出登录</text>
+    </view>
+  </view>
+</view>
