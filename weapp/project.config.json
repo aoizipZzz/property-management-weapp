@@ -49,7 +49,7 @@
   },
   "compileType": "miniprogram",
   "libVersion": "2.32.0",
-  "appid": "wx63129be25135b673",
+  "appid": "your-appid-here",
   "projectname": "property-mgmt-weapp",
   "condition": {},
   "simulatorPluginLibVersion": {},
